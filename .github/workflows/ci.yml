@@ -37,13 +37,22 @@ jobs:
 
       - name: Install the C compiler and ODBC Driver 18
         run: |
+          # The runner image already has the Microsoft prod repo. Its
+          # InRelease returns 403, and apt-get update then fails before
+          # any package is installed. Drop that source. The driver comes
+          # from the pool package, which does not need the repo.
+          if [ -d /etc/apt/sources.list.d ]; then
+            while IFS= read -r -d '' list; do
+              if sudo grep -q 'packages.microsoft.com' "$list"; then
+                sudo rm -f "$list"
+              fi
+            done < <(sudo find /etc/apt/sources.list.d -type f -print0)
+          fi
           sudo apt-get update
           sudo apt-get install -y build-essential unixodbc unixodbc-dev curl
-          curl -fsSL -o /tmp/packages-microsoft-prod.deb \
-            https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb
-          sudo dpkg -i /tmp/packages-microsoft-prod.deb
-          sudo apt-get update
-          sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18
+          curl -fsSL -o /tmp/msodbcsql18.deb \
+            https://packages.microsoft.com/ubuntu/24.04/prod/pool/main/m/msodbcsql18/msodbcsql18_18.7.2.1-1_amd64.deb
+          sudo ACCEPT_EULA=Y dpkg -i /tmp/msodbcsql18.deb
           # The Ubuntu OTP build from setup-beam ships the odbc application
           # but not priv/bin/odbcserver. Connect then fails with
           # port_program_executable_not_found, and every SQL Server case
