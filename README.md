@@ -18,6 +18,66 @@ There is no `sql_stream_store_actors_in_memory` and no `sql_stream_store_actors_
 
 The cursor contract is [docs/cursor.md](docs/cursor.md).
 
+# Usage
+
+Start the store you already use. Create its schema. Start the matching cursor adapter against the same database and call `ensure_schema` once. Pass both handles in. After that, keep calling `sql_stream_store:*`. Actors do not call `ensure_schema`. They do not start `odbc`. They do not choose a dialect.
+
+The stream id is the identity. Restart reads that stream and folds it. The init arguments are not the state. The mailbox is not persisted.
+
+Postgres is the shape. The other dialects use the connect fun from that store's README. The callback is in [sql_stream_store_actors](apps/sql_stream_store_actors/README.md).
+
+```erlang
+application:ensure_all_started(sql_stream_store_postgres),
+application:ensure_all_started(sql_stream_store_actors),
+
+Connect = fun() ->
+    epgsql:connect(#{
+        host => "127.0.0.1",
+        username => "postgres",
+        database => "events",
+        port => 5432
+    })
+end,
+
+{ok, Pid} = sql_stream_store_postgres_store:start(#{
+    connect => Connect,
+    schema => <<"dbo">>,
+    get_utc_now => fun() -> erlang:system_time(microsecond) end
+}),
+ok = sql_stream_store_postgres_store:create_schema_if_not_exists(Pid),
+Store = sql_stream_store:store(sql_stream_store_postgres_store, Pid),
+
+{ok, Cursor} = sql_stream_store_actors_postgres:start_link(#{
+    connect => Connect,
+    schema => <<"dbo">>
+}),
+ok = sql_stream_store_actors_cursor:ensure_schema(Cursor),
+
+{ok, Counter} = sql_stream_store_actors:start_link(#{
+    store => Store,
+    cursor => Cursor,
+    id => <<"counter-1">>,
+    module => counter
+}),
+ok = sql_stream_store_actors:command(Counter, {add, 1}),
+1 = sql_stream_store_actors:command(<<"counter-1">>, get).
+```
+
+`command/2` accepts the pid or, when the registration is global, the stream id. The default registration is global. The name is the id.
+
+Encryption is the wrapper, not a second store. Start the key adapter, wrap, call `ensure_schema` on the wrapper, and pass that handle in. The cursor still uses `connect`. It does not go through the wrapper. There is no key table on HAL.
+
+```erlang
+{ok, Keys} = sql_stream_store_crypto_postgres:start_link(#{
+    connect => Connect,
+    schema => <<"dbo">>
+}),
+{ok, Store} = sql_stream_store_crypto:start_link(EventStore, #{keys => Keys}),
+ok = sql_stream_store_crypto:ensure_schema(Store).
+```
+
+`crypto_shred` deletes the key. A later start of that id does not run. A supervisor whose child key is gone appends `child_closed` on its own stream and stays up. `shred_tree/2` shreds children first, then the parent. A process that is already running is not stopped.
+
 # Building
 
 ```

@@ -18,9 +18,70 @@ That pulls `sql_stream_store_common` 1.0.0. It does not pull a driver, a store a
 
 ## Usage
 
-Start the store you already use. Start the matching cursor adapter against the same database. Pass both handles in. After that, keep calling `sql_stream_store:*`. Actors do not call `ensure_schema`. They do not start `odbc`. They do not choose a dialect.
+The store and the cursor come from a dialect package. This application only sees the two handles. See the dialect README for `connect`. The cursor contract is [docs/cursor.md](../../docs/cursor.md).
 
-The cursor contract is [docs/cursor.md](../../docs/cursor.md).
+```erlang
+{ok, Pid} = sql_stream_store_actors:start_link(#{
+    store => Store,
+    cursor => Cursor,
+    id => <<"counter-1">>,
+    module => counter
+}),
+ok = sql_stream_store_actors:command(Pid, {add, 1}),
+1 = sql_stream_store_actors:command(<<"counter-1">>, get).
+```
+
+`id` is a binary of at most 994 bytes. It is utf8. It does not start with `$` or `error:`. That leaves room for the error stream, whose id is `<<"error:", Id/binary>>`. The default registration is `global`, and the name is that same id. `none` and `{local, Name}` use the id as the stream id and do not register it globally.
+
+`module` is your callback. `kind/0` is optional. `supervisor` makes a directory. Anything else, including a missing `kind/0`, is an edge. `init/1` is optional. It receives the args from `start_link` or from `open_child`. It returns `{ok, Domain}` or `{error, Reason}`. Those args are not the state. Restart folds the stream and does not pass the old domain in.
+
+`fold/2` receives one decoded `state` body and the domain so far. It returns the next domain. A raise is `fold_failed`. The poison event goes on `<<"error:", Id/binary>>`. It does not contain the event that failed. Directory events are not folded as state.
+
+`handle_command/2` returns `{reply, Reply, Events}`. `Events` is a list of maps. Each map is one `state` event. An empty list writes nothing. `get` in the module below does not append. `{add, 1}` does.
+
+```erlang
+-module(counter).
+-export([init/1, fold/2, handle_command/2]).
+
+init(_Args) ->
+    {ok, 0}.
+
+fold(#{<<"n">> := N}, _Domain) ->
+    N.
+
+handle_command(get, N) ->
+    {reply, N, []};
+handle_command({add, D}, N) when is_integer(D) ->
+    {reply, ok, [#{<<"n">> => N + D}]}.
+```
+
+A supervisor opens children. The child id is that child's stream id. The module and args are written on the parent stream. A restart of the parent reads that stream and starts the children that are still open. It does not remember them in the process.
+
+```erlang
+-module(root).
+-export([kind/0]).
+
+kind() ->
+    supervisor.
+```
+
+```erlang
+{ok, Sup} = sql_stream_store_actors:start_link(#{
+    store => Store,
+    cursor => Cursor,
+    id => <<"root">>,
+    module => root
+}),
+ok = sql_stream_store_actors:open_child(Sup, <<"counter-1">>, counter, #{}),
+ok = sql_stream_store_actors:command(<<"counter-1">>, {add, 1}),
+ok = sql_stream_store_actors:close_child(Sup, <<"counter-1">>).
+```
+
+`close/1` appends `closed` on that actor's own stream. A later start of a closed id returns `{error, closed}` unless `reopen` is true. `close_stream/2` does the same write without a process. A shredded stream is already done. `close_stream/2` does not append to it.
+
+`shred_tree/2` calls `sql_stream_store_crypto:crypto_shred/2`. Children first, then this stream. A failure leaves the parent readable. A second call is `ok`. It does not append `child_closed`. The next start of the parent does, if the parent key is still there. A start whose own key is gone returns `{error, shredded}` and does not fold. A process that is already running is not stopped. An append after shred creates a new key. The old events stay unreadable, and the next start fails as `decrypt_failed`, not `shredded`.
+
+`register`, `lease_ms`, and `renew_ms` have defaults. The lease is a minute. Renew is half of that. Change them when there is a measurement.
 
 ## HAL and HTTP
 
