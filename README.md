@@ -14,7 +14,7 @@ Depend on the store you already use and the matching actors package. The others 
 | [sql_stream_store_actors_mssql](apps/sql_stream_store_actors_mssql/README.md) | SQL Server cursor adapter |
 | [sql_stream_store_actors_sqlite](apps/sql_stream_store_actors_sqlite/README.md) | SQLite cursor adapter |
 
-There is no `sql_stream_store_actors_in_memory` and no `sql_stream_store_actors_hal`. The in-memory cursor is an ETS table in the common application. HAL and HTTP use the dialect behind the store, or the memory cursor.
+There is no `sql_stream_store_actors_in_memory` and no `sql_stream_store_actors_hal`. The in-memory cursor is an ETS table in the common application. HAL and HTTP use the dialect behind the store, or the memory cursor. The common application's `hal` profile is not the default test profile and is not part of `script/ci`. It runs the actor cases through the HTTP client of a HAL listener on the in-memory store.
 
 The cursor contract is [docs/cursor.md](docs/cursor.md).
 

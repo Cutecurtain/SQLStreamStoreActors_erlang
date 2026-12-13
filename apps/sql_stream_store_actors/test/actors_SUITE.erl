@@ -115,7 +115,12 @@ all() ->
     ].
 
 init_per_testcase(_Case, Config) ->
-    [{world, actors_ct:store()} | Config].
+    case actors_ct:take_skip() of
+        undefined ->
+            [{world, actors_ct:store()} | Config];
+        Reason ->
+            {skip, Reason}
+    end.
 
 end_per_testcase(_Case, Config) ->
     lists:foreach(fun(Name) ->

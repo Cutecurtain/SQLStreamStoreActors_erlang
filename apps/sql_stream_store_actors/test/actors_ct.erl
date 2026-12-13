@@ -9,6 +9,8 @@
 
 -export([
     set_world/1,
+    set_skip/1,
+    take_skip/0,
     store/0,
     stop_store/1,
     trace/1,
@@ -24,15 +26,30 @@
     count_type/3
 ]).
 
-%% A dialect or wrapper run sets this before the suite builds a world.
-%% The common suite leaves it unset and stays on the in-memory store.
-%% This module still does not name a dialect.
+%% A dialect, wrapper, or HAL run sets this before the suite builds a
+%% world. The common suite leaves it unset and stays on the in-memory
+%% store. This module still does not name a dialect, HAL, or HTTP.
 set_world(Fun) when is_function(Fun, 0) ->
     persistent_term:put({?MODULE, world}, Fun),
     ok;
 set_world(undefined) ->
     _ = persistent_term:erase({?MODULE, world}),
     ok.
+
+%% A hook sets this before `init_per_testcase`. The suite returns
+%% `{skip, Reason}`. The hook's own skip tuple is not accepted here.
+set_skip(Reason) ->
+    persistent_term:put({?MODULE, skip}, Reason),
+    ok.
+
+take_skip() ->
+    case persistent_term:get({?MODULE, skip}, undefined) of
+        undefined ->
+            undefined;
+        Reason ->
+            _ = persistent_term:erase({?MODULE, skip}),
+            Reason
+    end.
 
 store() ->
     case persistent_term:get({?MODULE, world}, undefined) of
