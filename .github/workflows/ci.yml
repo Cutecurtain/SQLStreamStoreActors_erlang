@@ -50,9 +50,12 @@ jobs:
           fi
           sudo apt-get update
           sudo apt-get install -y build-essential unixodbc unixodbc-dev curl
+          # dpkg does not fetch Depends. The driver needs odbcinst, which
+          # is not pulled in by unixodbc. apt installs the deb and that
+          # dependency from Ubuntu. The Microsoft repo stays removed.
           curl -fsSL -o /tmp/msodbcsql18.deb \
             https://packages.microsoft.com/ubuntu/24.04/prod/pool/main/m/msodbcsql18/msodbcsql18_18.7.2.1-1_amd64.deb
-          sudo ACCEPT_EULA=Y dpkg -i /tmp/msodbcsql18.deb
+          sudo ACCEPT_EULA=Y apt-get install -y /tmp/msodbcsql18.deb
           # The Ubuntu OTP build from setup-beam ships the odbc application
           # but not priv/bin/odbcserver. Connect then fails with
           # port_program_executable_not_found, and every SQL Server case
