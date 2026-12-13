@@ -1,0 +1,906 @@
+%%%-------------------------------------------------------------------
+%% @doc In-memory cases from "Tests that define done".
+%%
+%% The store is in-memory. The cursor is the ETS table. No dialect
+%% application and no crypto application are on this code path.
+%% A case that needs a `streams` row is not here.
+%% @end
+%%%-------------------------------------------------------------------
+
+-module(actors_SUITE).
+
+-include_lib("common_test/include/ct.hrl").
+-include_lib("sql_stream_store_common/include/sql_stream_store.hrl").
+
+-export([
+    all/0,
+    init_per_testcase/2,
+    end_per_testcase/2,
+    restart_same_id_no_second_id/1,
+    local_and_global_same_binary/1,
+    id_994_accepted_995_rejected/1,
+    prefix_ids_are_two_streams/1,
+    close_and_reopen_same_stream/1,
+    supervisor_stream_has_directory_not_child_state/1,
+    edge_stream_has_state_not_child_opened/1,
+    supervisor_state_on_own_stream/1,
+    error_stream_is_poison_and_not_read_for_recovery/1,
+    claim_events_on_actor_stream/1,
+    tail_read_before_forward/1,
+    empty_start_does_not_read_position_0/1,
+    closed_tail_does_not_fold/1,
+    other_tail_types_are_not_closed/1,
+    shredded_tail_does_not_start/1,
+    restart_folds_without_new_state/1,
+    command_lost_if_killed_before_append/1,
+    two_appends_one_wins_loser_unregisters/1,
+    open_then_kill_before_child_starts/1,
+    closed_on_child_before_child_closed/1,
+    stop_before_closed_comes_back/1,
+    child_closed_does_not_close_supervisor/1,
+    open_already_open_fails/1,
+    close_already_closed_appends_nothing/1,
+    nested_supervisor_comes_back/1,
+    mid_tree_kill_children_come_back/1,
+    claim_during_lease_is_wrong_expected_version/1,
+    claim_after_lease_builds_tree/1,
+    name_taken_is_already_started/1,
+    claim_before_cursor_seen_by_backwards_read/1,
+    fold_raise_supervisor_stays/1,
+    error_stream_reference_shape/1,
+    missing_module_does_not_exit_supervisor/1,
+    restart_attempts_quarantine_once/1,
+    already_started_release_does_not_quarantine/1,
+    kill_after_error_before_quarantine/1,
+    release_after_poison_event_gone/1,
+    shred_leaves_error_stream/1,
+    close_does_not_move_cursor_restart_advances/1,
+    quarantine_does_not_move_cursor_past_open/1,
+    all_closed_cursor_moves_past_prefix/1,
+    missing_row_reads_from_zero/1,
+    state_read_from_zero_directory_from_cursor/1,
+    forced_cursor_past_open_skips_child/1,
+    source_does_not_call_strong_rand/1,
+    application_spec_has_no_crypto_or_dialect/1
+]).
+
+all() ->
+    [
+        restart_same_id_no_second_id,
+        local_and_global_same_binary,
+        id_994_accepted_995_rejected,
+        prefix_ids_are_two_streams,
+        close_and_reopen_same_stream,
+        supervisor_stream_has_directory_not_child_state,
+        edge_stream_has_state_not_child_opened,
+        supervisor_state_on_own_stream,
+        error_stream_is_poison_and_not_read_for_recovery,
+        claim_events_on_actor_stream,
+        tail_read_before_forward,
+        empty_start_does_not_read_position_0,
+        closed_tail_does_not_fold,
+        other_tail_types_are_not_closed,
+        shredded_tail_does_not_start,
+        restart_folds_without_new_state,
+        command_lost_if_killed_before_append,
+        two_appends_one_wins_loser_unregisters,
+        open_then_kill_before_child_starts,
+        closed_on_child_before_child_closed,
+        stop_before_closed_comes_back,
+        child_closed_does_not_close_supervisor,
+        open_already_open_fails,
+        close_already_closed_appends_nothing,
+        nested_supervisor_comes_back,
+        mid_tree_kill_children_come_back,
+        claim_during_lease_is_wrong_expected_version,
+        claim_after_lease_builds_tree,
+        name_taken_is_already_started,
+        claim_before_cursor_seen_by_backwards_read,
+        fold_raise_supervisor_stays,
+        error_stream_reference_shape,
+        missing_module_does_not_exit_supervisor,
+        restart_attempts_quarantine_once,
+        already_started_release_does_not_quarantine,
+        kill_after_error_before_quarantine,
+        release_after_poison_event_gone,
+        shred_leaves_error_stream,
+        close_does_not_move_cursor_restart_advances,
+        quarantine_does_not_move_cursor_past_open,
+        all_closed_cursor_moves_past_prefix,
+        missing_row_reads_from_zero,
+        state_read_from_zero_directory_from_cursor,
+        forced_cursor_past_open_skips_child,
+        source_does_not_call_strong_rand,
+        application_spec_has_no_crypto_or_dialect
+    ].
+
+init_per_testcase(_Case, Config) ->
+    [{world, actors_ct:store()} | Config].
+
+end_per_testcase(_Case, Config) ->
+    lists:foreach(fun(Name) ->
+        case global:whereis_name(Name) of
+            Pid when is_pid(Pid) ->
+                actors_ct:kill(Pid);
+            _ ->
+                ok
+        end
+    end, global:registered_names()),
+    actors_ct:stop_store(?config(world, Config)),
+    ok.
+
+restart_same_id_no_second_id(Config) ->
+    World = world(Config),
+    Store = store(World),
+    Id = <<"actor-restart">>,
+    {ok, Sup} = actors_ct:start(World, Id, actors_supervisor),
+    ok = sql_stream_store_actors:open_child(Sup, <<"child-1">>, actors_edge, #{}),
+    Child = global:whereis_name(<<"child-1">>),
+    true = is_pid(Child),
+    true = is_pid(global:whereis_name(Id)),
+    [Opened] = [M || #stream_message{type = <<"child_opened">>} = M <- actors_ct:messages(Store, Id)],
+    #{<<"id_original">> := <<"child-1">>} = actors_ct:body(Opened),
+    false = maps:is_key(<<"id">>, actors_ct:body(Opened)),
+    true = lists:all(fun(#stream_message{stream_id = S}) -> S =:= Id end, actors_ct:messages(Store, Id)),
+    actors_ct:kill(Sup),
+    actors_ct:wait_name(Id),
+    {ok, Sup2} = actors_ct:start(World, Id, actors_supervisor),
+    Sup2 = global:whereis_name(Id),
+    true = is_pid(global:whereis_name(<<"child-1">>)),
+    1 = actors_ct:count_type(Store, Id, <<"child_opened">>).
+
+local_and_global_same_binary(Config) ->
+    World = world(Config),
+    Store = store(World),
+    Id = <<"same-binary">>,
+    {ok, Global} = actors_ct:start(World, #{id => Id, module => actors_edge, register => global, renew_ms => 0}),
+    ok = sql_stream_store_actors:command(Global, {add, 1}),
+    actors_ct:kill(Global),
+    actors_ct:wait_name(Id),
+    {ok, Local} = actors_ct:start(World, #{
+        id => Id,
+        module => actors_edge,
+        register => {local, actor_local_name},
+        renew_ms => 0
+    }),
+    Local = whereis(actor_local_name),
+    1 = sql_stream_store_actors:command(Local, get),
+    true = lists:all(fun(#stream_message{stream_id = S}) -> S =:= Id end, actors_ct:messages(Store, Id)).
+
+id_994_accepted_995_rejected(Config) ->
+    World = world(Config),
+    Store = store(World),
+    Id = binary:copy(<<"a">>, 994),
+    TooLong = binary:copy(<<"b">>, 995),
+    {error, bad_id} = actors_ct:start(World, TooLong, actors_edge),
+    [] = actors_ct:messages(Store, TooLong),
+    {error, bad_id} = actors_ct:start(World, <<"$nope">>, actors_edge),
+    {error, bad_id} = actors_ct:start(World, <<"error:nope">>, actors_edge),
+    {ok, Sup} = actors_ct:start(World, <<"sup-994">>, actors_supervisor),
+    {error, <<"start_failed">>} = sql_stream_store_actors:open_child(Sup, Id, actors_no_such_module, #{}),
+    ErrorId = <<"error:", Id/binary>>,
+    1000 = byte_size(ErrorId),
+    [Message] = actors_ct:messages(Store, ErrorId),
+    <<"poison">> = Message#stream_message.type,
+    ErrorId = Message#stream_message.stream_id,
+    #{<<"id_original">> := Id} = actors_ct:body(Message).
+
+prefix_ids_are_two_streams(Config) ->
+    World = world(Config),
+    Store = store(World),
+    {ok, A} = actors_ct:start(World, #{id => <<"pre">>, module => actors_edge, renew_ms => 0}),
+    {ok, B} = actors_ct:start(World, #{id => <<"prefix">>, module => actors_edge, register => none, renew_ms => 0}),
+    ok = sql_stream_store_actors:command(A, {add, 1}),
+    ok = sql_stream_store_actors:command(B, {add, 2}),
+    1 = sql_stream_store_actors:command(A, get),
+    2 = sql_stream_store_actors:command(B, get),
+    [<<"pre">>] = [M#stream_message.stream_id || M <- actors_ct:messages(Store, <<"pre">>), M#stream_message.type =:= <<"state">>],
+    [<<"prefix">>] = [M#stream_message.stream_id || M <- actors_ct:messages(Store, <<"prefix">>), M#stream_message.type =:= <<"state">>].
+
+close_and_reopen_same_stream(Config) ->
+    World = world(Config),
+    Store = store(World),
+    {ok, Sup} = actors_ct:start(World, <<"sup-reopen">>, actors_supervisor),
+    ok = sql_stream_store_actors:open_child(Sup, <<"again">>, actors_edge, #{}),
+    ok = sql_stream_store_actors:command(<<"again">>, {add, 1}),
+    ok = sql_stream_store_actors:close_child(Sup, <<"again">>),
+    ok = sql_stream_store_actors:open_child(Sup, <<"again">>, actors_edge, #{}),
+    1 = sql_stream_store_actors:command(<<"again">>, get),
+    ok = sql_stream_store_actors:command(<<"again">>, {add, 1}),
+    2 = sql_stream_store_actors:command(<<"again">>, get),
+    State = [M || #stream_message{type = <<"state">>} = M <- actors_ct:messages(Store, <<"again">>)],
+    2 = length(State),
+    <<"again">> = (hd(State))#stream_message.stream_id.
+
+supervisor_stream_has_directory_not_child_state(Config) ->
+    World = world(Config),
+    Store = store(World),
+    {ok, Sup} = actors_ct:start(World, <<"dir">>, actors_supervisor),
+    ok = sql_stream_store_actors:open_child(Sup, <<"leaf">>, actors_edge, #{}),
+    ok = sql_stream_store_actors:command(<<"leaf">>, {add, 4}),
+    ok = sql_stream_store_actors:close_child(Sup, <<"leaf">>),
+    Types = actors_ct:types(Store, <<"dir">>),
+    true = lists:member(<<"child_opened">>, Types),
+    true = lists:member(<<"child_closed">>, Types),
+    false = lists:member(<<"state">>, Types).
+
+edge_stream_has_state_not_child_opened(Config) ->
+    World = world(Config),
+    Store = store(World),
+    {ok, Edge} = actors_ct:start(World, <<"leaf-only">>, actors_edge),
+    ok = sql_stream_store_actors:command(Edge, {add, 1}),
+    Types = actors_ct:types(Store, <<"leaf-only">>),
+    true = lists:member(<<"state">>, Types),
+    false = lists:member(<<"child_opened">>, Types).
+
+supervisor_state_on_own_stream(Config) ->
+    World = world(Config),
+    Store = store(World),
+    {ok, Sup} = actors_ct:start(World, <<"stateful">>, actors_supervisor),
+    ok = sql_stream_store_actors:command(Sup, {add, 7}),
+    ok = sql_stream_store_actors:open_child(Sup, <<"kid">>, actors_edge, #{}),
+    Types = actors_ct:types(Store, <<"stateful">>),
+    true = lists:member(<<"state">>, Types),
+    true = lists:member(<<"child_opened">>, Types),
+    7 = sql_stream_store_actors:command(Sup, get),
+    [] = actors_ct:messages(Store, <<"stateful-state">>).
+
+error_stream_is_poison_and_not_read_for_recovery(Config) ->
+    World = actors_ct:trace(world(Config)),
+    Store = store(World),
+    poison_append(Store, <<"bad-rec">>),
+    {ok, Sup} = actors_ct:start(World, <<"sup-err">>, actors_supervisor),
+    {error, <<"fold_failed">>} = sql_stream_store_actors:open_child(Sup, <<"bad-rec">>, actors_poison, #{}),
+    ErrorId = <<"error:bad-rec">>,
+    [Message] = actors_ct:messages(inner(World), ErrorId),
+    <<"poison">> = Message#stream_message.type,
+    Before = length(actors_trace:calls(Store)),
+    actors_ct:kill(Sup),
+    actors_ct:wait_name(<<"sup-err">>),
+    {ok, _Sup2} = actors_ct:start(World, <<"sup-err">>, actors_supervisor),
+    Recovery = lists:nthtail(Before, actors_trace:calls(Store)),
+    Reads = [Call || {read_stream_backwards, <<"error:", _/binary>>, _, _, _} = Call <- Recovery],
+    Forwards = [Call || {read_stream_forwards, <<"error:", _/binary>>, _, _, _} = Call <- Recovery],
+    [] = Reads,
+    [] = Forwards.
+
+claim_events_on_actor_stream(Config) ->
+    World = world(Config),
+    Store = store(World),
+    {ok, _} = actors_ct:start(World, <<"claimer">>, actors_edge),
+    Types = actors_ct:types(Store, <<"claimer">>),
+    true = lists:member(<<"claimed">>, Types),
+    [] = actors_ct:messages(Store, <<"claim:claimer">>).
+
+tail_read_before_forward(Config) ->
+    World = actors_ct:trace(world(Config)),
+    Store = store(World),
+    {ok, _} = actors_ct:start(World, <<"tail">>, actors_edge),
+    [First | _] = actors_trace:calls(Store),
+    {read_stream_backwards, <<"tail">>, -1, 1, false} = First.
+
+empty_start_does_not_read_position_0(Config) ->
+    World = actors_ct:trace(world(Config)),
+    Store = store(World),
+    {ok, Pid} = actors_ct:start(World, <<"empty">>, actors_edge),
+    0 = sql_stream_store_actors:fold(Pid),
+    Forwards = [C || {read_stream_forwards, <<"empty">>, _, _, _} = C <- actors_trace:calls(Store)],
+    [] = Forwards.
+
+closed_tail_does_not_fold(Config) ->
+    World = actors_ct:trace(world(Config)),
+    Store = store(World),
+    ok = sql_stream_store_actors:close_stream(Store, <<"gone">>),
+    %% close_stream on a missing stream is a no-op. Append closed first.
+    ok = append(Store, <<"shut">>, ?EXPECTED_VERSION_NO_STREAM, <<"state">>, #{<<"n">> => 1}),
+    [Msg] = actors_ct:messages(Store, <<"shut">>),
+    ok = append(Store, <<"shut">>, Msg#stream_message.stream_version, <<"closed">>, #{}),
+    {error, closed} = actors_ct:start(World, <<"shut">>, actors_edge),
+    Forwards = actor_forwards(Store, <<"shut">>),
+    [] = Forwards.
+
+other_tail_types_are_not_closed(Config) ->
+    World = world(Config),
+    Store = store(World),
+    Types = [
+        <<"state">>,
+        <<"child_opened">>,
+        <<"child_closed">>,
+        <<"claimed">>,
+        <<"renewed">>,
+        <<"taken_over">>,
+        <<"child_quarantined">>,
+        <<"child_released">>
+    ],
+    lists:foreach(fun(Type) ->
+        Id = <<"tail-", Type/binary>>,
+        ok = append(Store, Id, ?EXPECTED_VERSION_NO_STREAM, Type, #{<<"n">> => 1}),
+        {ok, Pid} = actors_ct:start(World, #{id => Id, module => actors_edge, register => none, renew_ms => 0}),
+        true = is_pid(Pid),
+        actors_ct:kill(Pid)
+    end, Types).
+
+shredded_tail_does_not_start(Config) ->
+    World = actors_ct:trace(world(Config)),
+    Store = store(World),
+    ok = append(Store, <<"shred">>, ?EXPECTED_VERSION_NO_STREAM, <<"state">>, #{<<"n">> => 1}),
+    ok = actors_trace:shred(Store, <<"shred">>),
+    {error, shredded} = actors_ct:start(World, <<"shred">>, actors_edge),
+    Forwards = actor_forwards(Store, <<"shred">>),
+    [] = Forwards.
+
+restart_folds_without_new_state(Config) ->
+    World = world(Config),
+    Store = store(World),
+    Id = <<"fold-me">>,
+    {ok, Pid} = actors_ct:start(World, Id, actors_edge),
+    ok = sql_stream_store_actors:command(Pid, {add, 3}),
+    1 = actors_ct:count_type(Store, Id, <<"state">>),
+    actors_ct:kill(Pid),
+    actors_ct:wait_name(Id),
+    {ok, Pid2} = actors_ct:start(World, Id, actors_edge),
+    3 = sql_stream_store_actors:command(Pid2, get),
+    1 = actors_ct:count_type(Store, Id, <<"state">>).
+
+command_lost_if_killed_before_append(Config) ->
+    World = world(Config),
+    Store = store(World),
+    Id = <<"mailbox">>,
+    {ok, Pid} = actors_ct:start(World, Id, actors_edge),
+    spawn(fun() ->
+        try sql_stream_store_actors:command(Pid, block) catch _:_ -> ok end
+    end),
+    true = actors_ct:wait(fun() ->
+        process_info(Pid, status) =:= {status, waiting}
+    end),
+    actors_ct:kill(Pid),
+    actors_ct:wait_name(Id),
+    {ok, Pid2} = actors_ct:start(World, Id, actors_edge),
+    0 = sql_stream_store_actors:command(Pid2, get),
+    0 = actors_ct:count_type(Store, Id, <<"state">>).
+
+two_appends_one_wins_loser_unregisters(Config) ->
+    World = world(Config),
+    Store = store(World),
+    Id = <<"race">>,
+    {ok, A} = actors_ct:start(World, #{id => Id, module => actors_edge, register => global, renew_ms => 0}),
+    {ok, _B} = actors_ct:start(World, #{id => Id, module => actors_edge, register => none, renew_ms => 0}),
+    {error, wrong_expected_version} = sql_stream_store_actors:command(A, {add, 1}),
+    true = actors_ct:wait_dead(A),
+    undefined = global:whereis_name(Id),
+    0 = actors_ct:count_type(Store, Id, <<"state">>).
+
+open_then_kill_before_child_starts(Config) ->
+    World = world(Config),
+    Store = store(World),
+    {ok, Sup} = actors_ct:start(World, <<"late">>, actors_supervisor),
+    Version = sql_stream_store_actors:version(Sup),
+    ok = append(Store, <<"late">>, Version, <<"child_opened">>, #{
+        <<"id_original">> => <<"newborn">>,
+        <<"module">> => <<"actors_edge">>,
+        <<"args">> => #{}
+    }),
+    [] = actors_ct:messages(Store, <<"newborn">>),
+    actors_ct:kill(Sup),
+    actors_ct:wait_name(<<"late">>),
+    {ok, _} = actors_ct:start(World, <<"late">>, actors_supervisor),
+    true = is_pid(global:whereis_name(<<"newborn">>)),
+    0 = sql_stream_store_actors:command(<<"newborn">>, get).
+
+closed_on_child_before_child_closed(Config) ->
+    World = actors_ct:trace(world(Config)),
+    Store = store(World),
+    {ok, Sup} = actors_ct:start(World, <<"half-close">>, actors_supervisor),
+    ok = sql_stream_store_actors:open_child(Sup, <<"c">>, actors_edge, #{}),
+    ok = sql_stream_store_actors:command(<<"c">>, {add, 1}),
+    ChildVersion = sql_stream_store_actors:version(global:whereis_name(<<"c">>)),
+    ok = append(Store, <<"c">>, ChildVersion, <<"closed">>, #{}),
+    actors_ct:kill(Sup),
+    actors_ct:wait_name(<<"half-close">>),
+    {ok, _} = actors_ct:start(World, <<"half-close">>, actors_supervisor),
+    undefined = global:whereis_name(<<"c">>),
+    true = lists:member(<<"child_closed">>, actors_ct:types(Store, <<"half-close">>)),
+    Forwards = actor_forwards(Store, <<"c">>),
+    [] = Forwards.
+
+stop_before_closed_comes_back(Config) ->
+    World = world(Config),
+    Store = store(World),
+    {ok, Sup} = actors_ct:start(World, <<"safe">>, actors_supervisor),
+    ok = sql_stream_store_actors:open_child(Sup, <<"back">>, actors_edge, #{}),
+    ok = sql_stream_store_actors:command(<<"back">>, {add, 2}),
+    Child = global:whereis_name(<<"back">>),
+    exit(Child, kill),
+    actors_ct:wait_dead(Child),
+    actors_ct:kill(Sup),
+    actors_ct:wait_name(<<"safe">>),
+    {ok, _} = actors_ct:start(World, <<"safe">>, actors_supervisor),
+    2 = sql_stream_store_actors:command(<<"back">>, get),
+    false = lists:member(<<"closed">>, actors_ct:types(Store, <<"back">>)).
+
+child_closed_does_not_close_supervisor(Config) ->
+    World = world(Config),
+    {ok, Sup} = actors_ct:start(World, <<"still">>, actors_supervisor),
+    ok = sql_stream_store_actors:open_child(Sup, <<"a">>, actors_edge, #{}),
+    ok = sql_stream_store_actors:open_child(Sup, <<"b">>, actors_edge, #{}),
+    ok = sql_stream_store_actors:command(<<"a">>, {add, 1}),
+    ok = sql_stream_store_actors:command(<<"b">>, {add, 9}),
+    ok = sql_stream_store_actors:close_child(Sup, <<"a">>),
+    actors_ct:kill(Sup),
+    actors_ct:wait_name(<<"still">>),
+    {ok, _} = actors_ct:start(World, <<"still">>, actors_supervisor),
+    undefined = global:whereis_name(<<"a">>),
+    9 = sql_stream_store_actors:command(<<"b">>, get).
+
+open_already_open_fails(Config) ->
+    World = world(Config),
+    Store = store(World),
+    {ok, Sup} = actors_ct:start(World, <<"once">>, actors_supervisor),
+    ok = sql_stream_store_actors:open_child(Sup, <<"only">>, actors_edge, #{}),
+    {error, already_open} = sql_stream_store_actors:open_child(Sup, <<"only">>, actors_edge, #{}),
+    1 = actors_ct:count_type(Store, <<"once">>, <<"child_opened">>).
+
+close_already_closed_appends_nothing(Config) ->
+    World = world(Config),
+    Store = store(World),
+    {ok, _} = actors_ct:start(World, <<"closer">>, actors_edge),
+    ok = sql_stream_store_actors:close(global:whereis_name(<<"closer">>)),
+    1 = actors_ct:count_type(Store, <<"closer">>, <<"closed">>),
+    ok = sql_stream_store_actors:close_stream(Store, <<"closer">>),
+    1 = actors_ct:count_type(Store, <<"closer">>, <<"closed">>).
+
+nested_supervisor_comes_back(Config) ->
+    World = world(Config),
+    Store = store(World),
+    {ok, Root} = actors_ct:start(World, <<"root">>, actors_supervisor),
+    ok = sql_stream_store_actors:open_child(Root, <<"mid">>, actors_supervisor, #{}),
+    Mid = global:whereis_name(<<"mid">>),
+    ok = sql_stream_store_actors:open_child(Mid, <<"edge">>, actors_edge, #{}),
+    ok = sql_stream_store_actors:command(<<"edge">>, {add, 6}),
+    RootOpens = actors_ct:count_type(Store, <<"root">>, <<"child_opened">>),
+    MidOpens = actors_ct:count_type(Store, <<"mid">>, <<"child_opened">>),
+    actors_ct:kill(Root),
+    actors_ct:wait_name(<<"root">>),
+    actors_ct:wait_name(<<"mid">>),
+    actors_ct:wait_name(<<"edge">>),
+    {ok, _} = actors_ct:start(World, <<"root">>, actors_supervisor),
+    true = is_pid(global:whereis_name(<<"mid">>)),
+    6 = sql_stream_store_actors:command(<<"edge">>, get),
+    RootOpens = actors_ct:count_type(Store, <<"root">>, <<"child_opened">>),
+    MidOpens = actors_ct:count_type(Store, <<"mid">>, <<"child_opened">>).
+
+mid_tree_kill_children_come_back(Config) ->
+    World = world(Config),
+    {ok, Root} = actors_ct:start(World, <<"root2">>, actors_supervisor),
+    ok = sql_stream_store_actors:open_child(Root, <<"mid2">>, actors_supervisor, #{}),
+    Mid = global:whereis_name(<<"mid2">>),
+    ok = sql_stream_store_actors:open_child(Mid, <<"edge2">>, actors_edge, #{}),
+    ok = sql_stream_store_actors:command(<<"edge2">>, {add, 4}),
+    sys:terminate(Mid, crash),
+    true = actors_ct:wait(fun() ->
+        case global:whereis_name(<<"mid2">>) of
+            Pid when is_pid(Pid), Pid =/= Mid ->
+                is_process_alive(Pid);
+            _ ->
+                false
+        end
+    end),
+    true = actors_ct:wait(fun() ->
+        case global:whereis_name(<<"edge2">>) of
+            Pid when is_pid(Pid) ->
+                is_process_alive(Pid);
+            _ ->
+                false
+        end
+    end),
+    4 = sql_stream_store_actors:command(<<"edge2">>, get),
+    Mid2 = global:whereis_name(<<"mid2">>),
+    true = Mid2 =/= Mid,
+    true = is_process_alive(Root).
+
+claim_during_lease_is_wrong_expected_version(Config) ->
+    World = world(Config),
+    Store = store(World),
+    Id = <<"leased">>,
+    {ok, A} = actors_ct:start(World, #{id => Id, module => actors_edge, renew_ms => 0, lease_ms => 60000}),
+    Version = sql_stream_store_actors:version(A),
+    {error, wrong_expected_version} = sql_stream_store_actors:claim(Store, Id, #{
+        expected_version => Version,
+        observed_at => erlang:monotonic_time(millisecond),
+        lease_ms => 60000
+    }),
+    A = global:whereis_name(Id),
+    false = lists:member(<<"taken_over">>, actors_ct:types(Store, Id)),
+    true = is_process_alive(A).
+
+claim_after_lease_builds_tree(Config) ->
+    World = world(Config),
+    Store = store(World),
+    Id = <<"takeover">>,
+    {ok, A} = actors_ct:start(World, #{id => Id, module => actors_supervisor, renew_ms => 0, lease_ms => 40}),
+    ok = sql_stream_store_actors:open_child(A, <<"kept">>, actors_edge, #{}),
+    ok = sql_stream_store_actors:command(<<"kept">>, {add, 1}),
+    ObservedAt = erlang:monotonic_time(millisecond),
+    global:unregister_name(Id),
+    timer:sleep(50),
+    {ok, B} = actors_ct:start(World, #{
+        id => Id,
+        module => actors_supervisor,
+        challenge => true,
+        observed_at => ObservedAt,
+        lease_ms => 40,
+        renew_ms => 0
+    }),
+    true = is_pid(B),
+    true = lists:member(<<"taken_over">>, actors_ct:types(Store, Id)),
+    1 = sql_stream_store_actors:command(<<"kept">>, get),
+    {error, wrong_expected_version} = sql_stream_store_actors:command(A, {add, 1}),
+    true = actors_ct:wait_dead(A).
+
+name_taken_is_already_started(Config) ->
+    World = world(Config),
+    Store = store(World),
+    Id = <<"held-name">>,
+    {ok, A} = actors_ct:start(World, Id, actors_supervisor),
+    {already_started, A} = actors_ct:start(World, Id, actors_supervisor),
+    1 = actors_ct:count_type(Store, Id, <<"claimed">>),
+    [] = actors_ct:messages(Store, <<"error:", Id/binary>>),
+    false = lists:member(<<"child_quarantined">>, actors_ct:types(Store, Id)).
+
+claim_before_cursor_seen_by_backwards_read(Config) ->
+    World = actors_ct:trace(world(Config)),
+    Store = store(World),
+    Id = <<"cursor-claim">>,
+    {ok, Sup} = actors_ct:start(World, Id, actors_supervisor),
+    ok = sql_stream_store_actors:open_child(Sup, <<"ca">>, actors_edge, #{}),
+    ok = sql_stream_store_actors:open_child(Sup, <<"cb">>, actors_edge, #{}),
+    ok = sql_stream_store_actors:close_child(Sup, <<"ca">>),
+    actors_ct:kill(Sup),
+    actors_ct:wait_name(Id),
+    {ok, _} = actors_ct:start(World, Id, actors_supervisor),
+    %% Cursor is past the first claim after this restart's fold. Kill and
+    %% start once more so the claim sits before the stored bound.
+    actors_ct:kill(global:whereis_name(Id)),
+    actors_ct:wait_name(Id),
+    {ok, _} = actors_ct:start(World, Id, actors_supervisor),
+    true = lists:member(<<"taken_over">>, actors_ct:types(Store, Id)),
+    Scan = [
+        C || {read_stream_backwards, ClaimId, _, Count, _} = C <- actors_trace:calls(Store),
+        ClaimId =:= Id, Count =/= 1
+    ],
+    true = Scan =/= [].
+
+fold_raise_supervisor_stays(Config) ->
+    World = world(Config),
+    Store = store(World),
+    poison_append(Store, <<"bad">>),
+    {ok, Sup} = actors_ct:start(World, <<"alive">>, actors_supervisor),
+    ok = sql_stream_store_actors:open_child(Sup, <<"good">>, actors_edge, #{}),
+    {error, <<"fold_failed">>} = sql_stream_store_actors:open_child(Sup, <<"bad">>, actors_poison, #{}),
+    true = is_process_alive(Sup),
+    0 = sql_stream_store_actors:command(<<"good">>, get),
+    Kids = sql_stream_store_actors:which_children(Sup),
+    false = lists:keymember(<<"bad">>, 1, Kids),
+    true = lists:keymember(<<"good">>, 1, Kids).
+
+error_stream_reference_shape(Config) ->
+    World = world(Config),
+    Store = store(World),
+    poison_append(Store, <<"shaped">>),
+    {ok, Sup} = actors_ct:start(World, <<"shape-sup">>, actors_supervisor),
+    {error, <<"fold_failed">>} = sql_stream_store_actors:open_child(Sup, <<"shaped">>, actors_poison, #{}),
+    [Poison] = [M || #stream_message{type = <<"state">>} = M <- actors_ct:messages(Store, <<"shaped">>)],
+    [Error] = actors_ct:messages(Store, <<"error:shaped">>),
+    Body = actors_ct:body(Error),
+    <<"shaped">> = maps:get(<<"id_original">>, Body),
+    Version = Poison#stream_message.stream_version,
+    Version = maps:get(<<"stream_version">>, Body),
+    MessageId = Poison#stream_message.message_id,
+    MessageId = maps:get(<<"message_id">>, Body),
+    Position = Poison#stream_message.position,
+    Position = maps:get(<<"position">>, Body),
+    <<"fold_failed">> = maps:get(<<"kind">>, Body),
+    false = maps:is_key(<<"json_data">>, Body),
+    false = maps:is_key(<<"json_metadata">>, Body),
+    false = maps:is_key(<<"args">>, Body),
+    false = maps:is_key(<<"exception">>, Body),
+    nomatch = binary:match(Error#stream_message.json_data, <<"poison_fold">>),
+    nomatch = binary:match(Error#stream_message.json_metadata, <<"poison">>).
+
+missing_module_does_not_exit_supervisor(Config) ->
+    World = world(Config),
+    {ok, Sup} = actors_ct:start(World, <<"mod-sup">>, actors_supervisor),
+    {error, <<"start_failed">>} = sql_stream_store_actors:open_child(Sup, <<"missing">>, actors_not_loaded, #{}),
+    true = is_process_alive(Sup).
+
+restart_attempts_quarantine_once(Config) ->
+    World = world(Config),
+    Store = store(World),
+    poison_append(Store, <<"q">>),
+    {ok, Sup} = actors_ct:start(World, <<"qsup">>, actors_supervisor),
+    {error, <<"fold_failed">>} = sql_stream_store_actors:open_child(Sup, <<"q">>, actors_poison, #{}),
+    1 = length(actors_ct:messages(Store, <<"error:q">>)),
+    actors_ct:kill(Sup),
+    actors_ct:wait_name(<<"qsup">>),
+    {ok, Sup2} = actors_ct:start(World, <<"qsup">>, actors_supervisor),
+    true = is_process_alive(Sup2),
+    2 = length(actors_ct:messages(Store, <<"error:q">>)),
+    #{<<"q">> := #{status := quarantined}} = sql_stream_store_actors:directory(Sup2),
+    1 = actors_ct:count_type(Store, <<"qsup">>, <<"child_quarantined">>).
+
+already_started_release_does_not_quarantine(Config) ->
+    World = world(Config),
+    Store = store(World),
+    {ok, _Edge} = actors_ct:start(World, <<"running">>, actors_edge),
+    ok = append(Store, <<"rel-sup">>, ?EXPECTED_VERSION_NO_STREAM, <<"child_opened">>, #{
+        <<"id_original">> => <<"running">>,
+        <<"module">> => <<"actors_edge">>,
+        <<"args">> => #{}
+    }),
+    [Opened] = actors_ct:messages(Store, <<"rel-sup">>),
+    ok = append(Store, <<"rel-sup">>, Opened#stream_message.stream_version, <<"child_quarantined">>, #{
+        <<"id_original">> => <<"running">>
+    }),
+    {ok, Sup} = actors_ct:start(World, <<"rel-sup">>, actors_supervisor),
+    true = is_process_alive(Sup),
+    [] = actors_ct:messages(Store, <<"error:running">>),
+    #{<<"running">> := #{status := open}} = sql_stream_store_actors:directory(Sup),
+    true = lists:member(<<"child_released">>, actors_ct:types(Store, <<"rel-sup">>)).
+
+kill_after_error_before_quarantine(Config) ->
+    World = world(Config),
+    Store = store(World),
+    poison_append(Store, <<"gap">>),
+    ok = append(Store, <<"gap-sup">>, ?EXPECTED_VERSION_NO_STREAM, <<"child_opened">>, #{
+        <<"id_original">> => <<"gap">>,
+        <<"module">> => <<"actors_poison">>,
+        <<"args">> => #{}
+    }),
+    {ok, _} = sql_stream_store_actors_io:append_any(Store, <<"error:gap">>, <<"poison">>, #{
+        <<"id_original">> => <<"gap">>,
+        <<"kind">> => <<"fold_failed">>
+    }),
+    {ok, Sup} = actors_ct:start(World, <<"gap-sup">>, actors_supervisor),
+    true = is_process_alive(Sup),
+    true = lists:member(<<"child_quarantined">>, actors_ct:types(Store, <<"gap-sup">>)),
+    #{<<"gap">> := #{status := quarantined}} = sql_stream_store_actors:directory(Sup).
+
+release_after_poison_event_gone(Config) ->
+    World = world(Config),
+    Store = store(World),
+    poison_append(Store, <<"cleared">>),
+    [Poison] = actors_ct:messages(Store, <<"cleared">>),
+    {ok, Sup} = actors_ct:start(World, <<"clear-sup">>, actors_supervisor),
+    {error, <<"fold_failed">>} = sql_stream_store_actors:open_child(Sup, <<"cleared">>, actors_poison, #{}),
+    ok = sql_stream_store:delete_message(Store, <<"cleared">>, Poison#stream_message.message_id),
+    actors_ct:kill(Sup),
+    actors_ct:wait_name(<<"clear-sup">>),
+    {ok, Sup2} = actors_ct:start(World, <<"clear-sup">>, actors_supervisor),
+    true = is_pid(global:whereis_name(<<"cleared">>)),
+    #{<<"cleared">> := #{status := open}} = sql_stream_store_actors:directory(Sup2),
+    true = lists:member(<<"child_released">>, actors_ct:types(Store, <<"clear-sup">>)).
+
+shred_leaves_error_stream(Config) ->
+    World = actors_ct:trace(world(Config)),
+    Store = store(World),
+    poison_append(Store, <<"shred-child">>),
+    {ok, Sup} = actors_ct:start(World, <<"shred-sup">>, actors_supervisor),
+    {error, <<"fold_failed">>} = sql_stream_store_actors:open_child(Sup, <<"shred-child">>, actors_poison, #{}),
+    [Ref] = actors_ct:messages(Store, <<"error:shred-child">>),
+    ok = actors_trace:shred(Store, <<"shred-child">>),
+    actors_ct:kill(Sup),
+    actors_ct:wait_name(<<"shred-sup">>),
+    {ok, Sup2} = actors_ct:start(World, <<"shred-sup">>, actors_supervisor),
+    [Ref] = actors_ct:messages(Store, <<"error:shred-child">>),
+    {error, shredded} = sql_stream_store:read_stream_backwards(Store, <<"shred-child">>, -1, 1, false),
+    ShredTypes = actors_ct:types(inner(World), <<"shred-sup">>),
+    {true, ShredTypes} = {lists:member(<<"child_closed">>, ShredTypes), ShredTypes},
+    undefined = global:whereis_name(<<"shred-child">>),
+    true = is_process_alive(Sup2).
+
+close_does_not_move_cursor_restart_advances(Config) ->
+    World = actors_ct:trace(world(Config)),
+    Store = store(World),
+    Cursor = cursor(World),
+    {ok, Sup} = actors_ct:start(World, <<"cur">>, actors_pure),
+    ok = sql_stream_store_actors:open_child(Sup, <<"A">>, actors_edge, #{}),
+    {ok, {AVersion, _}} = sql_stream_store_actors_cursor:read_cursor(Cursor, <<"cur">>),
+    ok = sql_stream_store_actors:open_child(Sup, <<"B">>, actors_edge, #{}),
+    {ok, {AVersion, _}} = sql_stream_store_actors_cursor:read_cursor(Cursor, <<"cur">>),
+    ok = sql_stream_store_actors:close_child(Sup, <<"A">>),
+    {ok, {AVersion, _}} = sql_stream_store_actors_cursor:read_cursor(Cursor, <<"cur">>),
+    ok = sql_stream_store_actors:open_child(Sup, <<"C">>, actors_edge, #{}),
+    {ok, {AVersion, _}} = sql_stream_store_actors_cursor:read_cursor(Cursor, <<"cur">>),
+    BVersion = open_version(Store, <<"cur">>, <<"B">>),
+    actors_ct:kill(Sup),
+    actors_ct:wait_name(<<"cur">>),
+    {ok, _} = actors_ct:start(World, <<"cur">>, actors_pure),
+    undefined = global:whereis_name(<<"A">>),
+    true = is_pid(global:whereis_name(<<"B">>)),
+    {ok, {Advanced, _}} = sql_stream_store_actors_cursor:read_cursor(Cursor, <<"cur">>),
+    true = Advanced >= BVersion,
+    actors_ct:kill(global:whereis_name(<<"cur">>)),
+    actors_ct:wait_name(<<"cur">>),
+    {ok, _} = actors_ct:start(World, <<"cur">>, actors_pure),
+    Froms = actor_froms(Store, <<"cur">>),
+    true = lists:member(Advanced, Froms),
+    false = lists:member(0, Froms).
+
+quarantine_does_not_move_cursor_past_open(Config) ->
+    World = world(Config),
+    Store = store(World),
+    Cursor = cursor(World),
+    {ok, Sup} = actors_ct:start(World, <<"qcur">>, actors_pure),
+    ok = sql_stream_store_actors:open_child(Sup, <<"A">>, actors_edge, #{}),
+    ok = sql_stream_store_actors:open_child(Sup, <<"B">>, actors_edge, #{}),
+    ok = sql_stream_store_actors:close_child(Sup, <<"A">>),
+    BVersion = open_version(Store, <<"qcur">>, <<"B">>),
+    poison_append(Store, <<"B">>),
+    actors_ct:kill(Sup),
+    actors_ct:wait_name(<<"qcur">>),
+    {ok, Sup2} = actors_ct:start(World, <<"qcur">>, actors_pure),
+    {ok, {AtB, _}} = sql_stream_store_actors_cursor:read_cursor(Cursor, <<"qcur">>),
+    true = AtB =< BVersion,
+    #{<<"B">> := #{status := quarantined}} = sql_stream_store_actors:directory(Sup2),
+    actors_ct:kill(Sup2),
+    actors_ct:wait_name(<<"qcur">>),
+    {ok, Sup3} = actors_ct:start(World, <<"qcur">>, actors_pure),
+    {ok, {Still, _}} = sql_stream_store_actors_cursor:read_cursor(Cursor, <<"qcur">>),
+    true = Still =< BVersion,
+    #{<<"B">> := #{status := quarantined}} = sql_stream_store_actors:directory(Sup3).
+
+all_closed_cursor_moves_past_prefix(Config) ->
+    World = actors_ct:trace(world(Config)),
+    Cursor = cursor(World),
+    Store = store(World),
+    {ok, Sup} = actors_ct:start(World, <<"allc">>, actors_pure),
+    ok = sql_stream_store_actors:open_child(Sup, <<"A">>, actors_edge, #{}),
+    ok = sql_stream_store_actors:close_child(Sup, <<"A">>),
+    actors_ct:kill(Sup),
+    actors_ct:wait_name(<<"allc">>),
+    {ok, _} = actors_ct:start(World, <<"allc">>, actors_pure),
+    {ok, {Past, _}} = sql_stream_store_actors_cursor:read_cursor(Cursor, <<"allc">>),
+    true = Past > 0,
+    actors_ct:kill(global:whereis_name(<<"allc">>)),
+    actors_ct:wait_name(<<"allc">>),
+    {ok, _} = actors_ct:start(World, <<"allc">>, actors_pure),
+    Froms = [From || {read_stream_forwards, <<"allc">>, From, _, _} <- actors_trace:calls(Store)],
+    true = lists:member(Past, Froms),
+    false = lists:member(0, Froms).
+
+missing_row_reads_from_zero(Config) ->
+    World = actors_ct:trace(world(Config)),
+    Store = store(World),
+    Cursor = cursor(World),
+    {ok, Sup} = actors_ct:start(World, <<"norow">>, actors_pure),
+    Version = sql_stream_store_actors:version(Sup),
+    ok = append(Store, <<"norow">>, Version, <<"child_opened">>, #{
+        <<"id_original">> => <<"seen">>,
+        <<"module">> => <<"actors_edge">>,
+        <<"args">> => #{}
+    }),
+    {ok, none} = sql_stream_store_actors_cursor:read_cursor(Cursor, <<"norow">>),
+    actors_ct:kill(Sup),
+    actors_ct:wait_name(<<"norow">>),
+    {ok, _} = actors_ct:start(World, <<"norow">>, actors_pure),
+    true = is_pid(global:whereis_name(<<"seen">>)),
+    {ok, {_Version, _Pos}} = sql_stream_store_actors_cursor:read_cursor(Cursor, <<"norow">>),
+    true = lists:member(0, [From || {read_stream_forwards, <<"norow">>, From, _, _} <- actors_trace:calls(Store)]).
+
+state_read_from_zero_directory_from_cursor(Config) ->
+    World = actors_ct:trace(world(Config)),
+    Store = store(World),
+    {ok, Sup} = actors_ct:start(World, <<"split">>, actors_supervisor),
+    ok = sql_stream_store_actors:command(Sup, {add, 5}),
+    ok = sql_stream_store_actors:open_child(Sup, <<"A">>, actors_edge, #{}),
+    AVersion = open_version(Store, <<"split">>, <<"A">>),
+    ok = sql_stream_store_actors:close_child(Sup, <<"A">>),
+    ok = sql_stream_store_actors:open_child(Sup, <<"B">>, actors_edge, #{}),
+    actors_ct:kill(Sup),
+    actors_ct:wait_name(<<"split">>),
+    {ok, Sup2} = actors_ct:start(World, <<"split">>, actors_supervisor),
+    5 = sql_stream_store_actors:command(Sup2, get),
+    Froms = [From || {read_stream_forwards, <<"split">>, From, _, _} <- actors_trace:calls(Store)],
+    true = lists:member(0, Froms),
+    true = lists:any(fun(From) -> From >= AVersion end, Froms).
+
+forced_cursor_past_open_skips_child(Config) ->
+    World = actors_ct:trace(world(Config)),
+    Store = store(World),
+    Cursor = cursor(World),
+    {ok, Sup} = actors_ct:start(World, <<"skip">>, actors_pure),
+    ok = sql_stream_store_actors:open_child(Sup, <<"A">>, actors_edge, #{}),
+    ok = sql_stream_store_actors:open_child(Sup, <<"B">>, actors_edge, #{}),
+    ok = sql_stream_store_actors_cursor:force(Cursor, <<"skip">>, 1000, 1000),
+    {ok, {1000, 1000}} = sql_stream_store_actors_cursor:read_cursor(Cursor, <<"skip">>),
+    actors_ct:kill(Sup),
+    actors_ct:wait_name(<<"skip">>),
+    {ok, _} = actors_ct:start(World, <<"skip">>, actors_pure),
+    undefined = global:whereis_name(<<"A">>),
+    undefined = global:whereis_name(<<"B">>),
+    true = lists:member(1000, [From || {read_stream_forwards, <<"skip">>, From, _, _} <- actors_trace:calls(Store)]).
+
+source_does_not_call_strong_rand(Config) ->
+    _ = ?config(world, Config),
+    Src = src_dir(),
+    {ok, Names} = file:list_dir(Src),
+    Hits = lists:foldl(fun(Name, Acc) ->
+        Path = filename:join(Src, Name),
+        {ok, Bin} = file:read_file(Path),
+        case binary:match(Bin, <<"crypto:strong_rand_bytes">>) of
+            nomatch ->
+                Acc;
+            _ ->
+                [Name | Acc]
+        end
+    end, [], [N || N <- Names, filename:extension(N) =:= ".erl"]),
+    [] = Hits.
+
+application_spec_has_no_crypto_or_dialect(Config) ->
+    _ = ?config(world, Config),
+    {ok, Keys} = application:get_all_key(sql_stream_store_actors),
+    Apps = proplists:get_value(applications, Keys),
+    false = lists:member(crypto, Apps),
+    false = lists:member(sql_stream_store_crypto, Apps),
+    false = lists:member(sql_stream_store_actors_postgres, Apps),
+    false = lists:member(sql_stream_store_postgres, Apps),
+    false = lists:member(sql_stream_store_in_memory, Apps).
+
+world(Config) ->
+    ?config(world, Config).
+
+store(#{store := Store}) ->
+    Store.
+
+inner(#{inner := Inner}) ->
+    Inner;
+inner(#{store := Store}) ->
+    Store.
+
+cursor(#{cursor := Cursor}) ->
+    Cursor.
+
+append(Store, Id, Expected, Type, Body) ->
+    case sql_stream_store_actors_io:append(Store, Id, Expected, Type, Body) of
+        {ok, _} ->
+            ok;
+        {error, _} = Error ->
+            Error
+    end.
+
+poison_append(Store, Id) ->
+    case sql_stream_store_actors_io:append_any(Store, Id, <<"state">>, #{<<"poison">> => true}) of
+        {ok, _} ->
+            ok;
+        {error, _} = Error ->
+            Error
+    end.
+
+open_version(Store, SupId, ChildId) ->
+    [Message] = [
+        M || #stream_message{type = <<"child_opened">>} = M <- actors_ct:messages(Store, SupId),
+        maps:get(<<"id_original">>, actors_ct:body(M)) =:= ChildId
+    ],
+    Message#stream_message.stream_version.
+
+actor_froms(Store, Id) ->
+    [
+        From || {read_stream_forwards, StreamId, From, Count, _} <- actors_trace:calls(Store),
+        StreamId =:= Id, Count =/= 1000
+    ].
+
+actor_forwards(Store, Id) ->
+    [
+        Call || {read_stream_forwards, StreamId, _, Count, _} = Call <- actors_trace:calls(Store),
+        StreamId =:= Id, Count =/= 1000
+    ].
+
+src_dir() ->
+    Lib = code:lib_dir(sql_stream_store_actors),
+    Src = filename:join(Lib, "src"),
+    case filelib:is_dir(Src) of
+        true ->
+            Src;
+        false ->
+            filename:join([Lib, "..", "..", "..", "..", "apps", "sql_stream_store_actors", "src"])
+    end.
