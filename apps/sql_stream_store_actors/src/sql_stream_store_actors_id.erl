@@ -1,8 +1,15 @@
 %%%-------------------------------------------------------------------
 %% @doc Actor id checks. Rejected before any append.
 %%
-%% The id is `id_original`. At most 994 bytes, so `<<"error:", Id>>`
-%% fits in 1000. It does not start with `$` or `error:`. It is utf8.
+%% The id is `id_original`. It does not start with `$` or `error:`.
+%% It is utf8.
+%%
+%% The column is `NVARCHAR(1000)`. SQL Server indexes `IdOriginal`
+%% and `IdInternal`. `NVARCHAR` is two bytes a character, and that
+%% nonclustered key cannot exceed 1700 bytes. `IdInternal` is 4.
+%% That leaves 848 characters. `<<"error:", Id>>` is the error
+%% stream id, so the actor id stops at 841. Filling the column
+%% does not fit the index. Do not change the store to make 1000 fit.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -10,7 +17,7 @@
 
 -export([validate/1, error_id/1]).
 
--define(MAX, 994).
+-define(MAX, 841).
 
 -spec validate(term()) -> ok | {error, bad_id}.
 validate(Id) when is_binary(Id) ->

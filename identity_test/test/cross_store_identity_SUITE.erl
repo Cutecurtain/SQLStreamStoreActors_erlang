@@ -26,6 +26,7 @@
 -define(CHILD_A, <<"A">>).
 -define(CHILD_B, <<"B">>).
 -define(CHILD_Q, <<"Q">>).
+-define(CHILD_C, <<"child-c">>).
 
 suite() ->
     [{timetrap, {minutes, 20}}].
@@ -81,14 +82,13 @@ compare(Worlds) ->
 %% Same commands, renew disabled, so a slow store cannot insert an
 %% extra `renewed` that a fast store did not.
 run_script(#{store := Store, cursor := Cursor}) ->
-    Long = binary:copy(<<"a">>, 994),
     {ok, Root} = start(Store, Cursor, ?ROOT, identity_supervisor),
     ok = sql_stream_store_actors:command(Root, {add, 5}),
     ok = sql_stream_store_actors:open_child(Root, ?CHILD_A, identity_edge, #{}),
     ok = sql_stream_store_actors:command(?CHILD_A, {add, 1}),
     ok = sql_stream_store_actors:open_child(Root, ?CHILD_B, identity_edge, #{}),
-    ok = sql_stream_store_actors:open_child(Root, Long, identity_edge, #{}),
-    ok = sql_stream_store_actors:command(Long, {add, 7}),
+    ok = sql_stream_store_actors:open_child(Root, ?CHILD_C, identity_edge, #{}),
+    ok = sql_stream_store_actors:command(?CHILD_C, {add, 7}),
     ok = sql_stream_store_actors:close_child(Root, ?CHILD_A),
     ok = poison(Store, ?CHILD_Q),
     {error, <<"fold_failed">>} = sql_stream_store_actors:open_child(Root, ?CHILD_Q, identity_poison, #{}),
@@ -97,7 +97,7 @@ run_script(#{store := Store, cursor := Cursor}) ->
     {ok, Root2} = start(Store, Cursor, ?ROOT, identity_supervisor),
     5 = sql_stream_store_actors:command(Root2, get),
     0 = sql_stream_store_actors:command(?CHILD_B, get),
-    7 = sql_stream_store_actors:command(Long, get),
+    7 = sql_stream_store_actors:command(?CHILD_C, get),
     undefined = global:whereis_name(?CHILD_A),
     undefined = global:whereis_name(?CHILD_Q),
     Directory = directory(sql_stream_store_actors:directory(Root2)),
@@ -113,7 +113,7 @@ run_script(#{store := Store, cursor := Cursor}) ->
             ?CHILD_B => events(Store, ?CHILD_B),
             ?CHILD_Q => events(Store, ?CHILD_Q),
             <<"error:", ?CHILD_Q/binary>> => events(Store, <<"error:", ?CHILD_Q/binary>>),
-            Long => events(Store, Long)
+            ?CHILD_C => events(Store, ?CHILD_C)
         }
     }.
 

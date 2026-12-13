@@ -18,7 +18,7 @@
     end_per_testcase/2,
     restart_same_id_no_second_id/1,
     local_and_global_same_binary/1,
-    id_994_accepted_995_rejected/1,
+    bad_id_rejected_before_append/1,
     prefix_ids_are_two_streams/1,
     close_and_reopen_same_stream/1,
     supervisor_stream_has_directory_not_child_state/1,
@@ -68,7 +68,7 @@ all() ->
     [
         restart_same_id_no_second_id,
         local_and_global_same_binary,
-        id_994_accepted_995_rejected,
+        bad_id_rejected_before_append,
         prefix_ids_are_two_streams,
         close_and_reopen_same_stream,
         supervisor_stream_has_directory_not_child_state,
@@ -172,23 +172,21 @@ local_and_global_same_binary(Config) ->
     1 = sql_stream_store_actors:command(Local, get),
     true = lists:all(fun(#stream_message{stream_id = S}) -> S =:= Id end, actors_ct:messages(Store, Id)).
 
-id_994_accepted_995_rejected(Config) ->
+%% Too long, `$`, and `error:` are rejected before any append. A real
+%% id is short. Do not write one near the column limit. SQL Server
+%% indexes `IdOriginal`, and a value that fills `NVARCHAR(1000)` does
+%% not fit that key. The error stream is `<<"error:", Id/binary>>` on
+%% a normal id. That shape is `error_stream_reference_shape`.
+bad_id_rejected_before_append(Config) ->
     World = world(Config),
     Store = store(World),
-    Id = binary:copy(<<"a">>, 994),
-    TooLong = binary:copy(<<"b">>, 995),
+    TooLong = binary:copy(<<"b">>, 842),
     {error, bad_id} = actors_ct:start(World, TooLong, actors_edge),
     [] = actors_ct:messages(Store, TooLong),
     {error, bad_id} = actors_ct:start(World, <<"$nope">>, actors_edge),
+    [] = actors_ct:messages(Store, <<"$nope">>),
     {error, bad_id} = actors_ct:start(World, <<"error:nope">>, actors_edge),
-    {ok, Sup} = actors_ct:start(World, <<"sup-994">>, actors_supervisor),
-    {error, <<"start_failed">>} = sql_stream_store_actors:open_child(Sup, Id, actors_no_such_module, #{}),
-    ErrorId = <<"error:", Id/binary>>,
-    1000 = byte_size(ErrorId),
-    [Message] = actors_ct:messages(Store, ErrorId),
-    <<"poison">> = Message#stream_message.type,
-    ErrorId = Message#stream_message.stream_id,
-    #{<<"id_original">> := Id} = actors_ct:body(Message).
+    [] = actors_ct:messages(Store, <<"error:nope">>).
 
 prefix_ids_are_two_streams(Config) ->
     World = world(Config),

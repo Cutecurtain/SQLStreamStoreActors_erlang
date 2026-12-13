@@ -31,7 +31,7 @@ ok = sql_stream_store_actors:command(Pid, {add, 1}),
 1 = sql_stream_store_actors:command(<<"counter-1">>, get).
 ```
 
-`id` is a binary of at most 994 bytes. It is utf8. It does not start with `$` or `error:`. That leaves room for the error stream, whose id is `<<"error:", Id/binary>>`. The default registration is `global`, and the name is that same id. `none` and `{local, Name}` use the id as the stream id and do not register it globally.
+`id` is a binary of at most 841 bytes. It is utf8. It does not start with `$` or `error:`. The error stream id is `<<"error:", Id/binary>>`, so that id is at most 847 characters. The column allows 1000. SQL Server indexes `IdOriginal` and `IdInternal`, and that key cannot exceed 1700 bytes. `NVARCHAR` is two bytes a character. Filling the column does not fit the index. The default registration is `global`, and the name is that same id. `none` and `{local, Name}` use the id as the stream id and do not register it globally.
 
 `module` is your callback. `kind/0` is optional. `supervisor` makes a directory. Anything else, including a missing `kind/0`, is an edge. `init/1` is optional. It receives the args from `start_link` or from `open_child`. It returns `{ok, Domain}` or `{error, Reason}`. Those args are not the state. Restart folds the stream and does not pass the old domain in.
 
