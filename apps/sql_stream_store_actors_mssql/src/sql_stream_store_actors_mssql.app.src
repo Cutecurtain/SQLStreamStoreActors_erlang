@@ -1,0 +1,14 @@
+{application, sql_stream_store_actors_mssql, [
+    {description, "SQL Server cursor adapter for sql_stream_store_actors"},
+    {vsn, "1.0.0"},
+    {registered, []},
+    {applications, [
+        kernel,
+        stdlib,
+        sql_stream_store_actors
+    ]},
+    {env, []},
+    {modules, []},
+    {licenses, ["MIT"]},
+    {links, [{"GitHub", "https://github.com/Cutecurtain/SQLStreamStoreActors_erlang"}]}
+]}.
