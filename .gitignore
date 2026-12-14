@@ -4,3 +4,4 @@ _checkouts/
 rebar.lock
 *.beam
 erl_crash.dump
+examples/chat/data/

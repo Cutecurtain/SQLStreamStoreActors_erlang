@@ -1,0 +1,46 @@
+#!/bin/sh
+# Link checkouts so this example builds against the local apps.
+# Targets are relative to _checkouts/, not to this directory.
+# examples/chat/_checkouts is three levels below the actor repo
+# and four below the sibling repos.
+set -eu
+root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+cd "$root"
+mkdir -p _checkouts
+
+link() {
+    ln -sfn "$2" "$root/_checkouts/$1"
+}
+
+link sql_stream_store_actors ../../../apps/sql_stream_store_actors
+link sql_stream_store_actors_postgres ../../../apps/sql_stream_store_actors_postgres
+link sql_stream_store_actors_mysql ../../../apps/sql_stream_store_actors_mysql
+link sql_stream_store_actors_sqlite ../../../apps/sql_stream_store_actors_sqlite
+link sql_stream_store_actors_mssql ../../../apps/sql_stream_store_actors_mssql
+
+link sql_stream_store_common ../../../../SQLStreamStore_erlang/apps/sql_stream_store_common
+link sql_stream_store_postgres ../../../../SQLStreamStore_erlang/apps/sql_stream_store_postgres
+link sql_stream_store_mysql ../../../../SQLStreamStore_erlang/apps/sql_stream_store_mysql
+link sql_stream_store_sqlite ../../../../SQLStreamStore_erlang/apps/sql_stream_store_sqlite
+link sql_stream_store_mssql ../../../../SQLStreamStore_erlang/apps/sql_stream_store_mssql
+
+link sql_stream_store_crypto ../../../../SQLEncryptedStreamStore_erlang/apps/sql_stream_store_crypto
+link sql_stream_store_crypto_postgres ../../../../SQLEncryptedStreamStore_erlang/apps/sql_stream_store_crypto_postgres
+link sql_stream_store_crypto_mysql ../../../../SQLEncryptedStreamStore_erlang/apps/sql_stream_store_crypto_mysql
+link sql_stream_store_crypto_sqlite ../../../../SQLEncryptedStreamStore_erlang/apps/sql_stream_store_crypto_sqlite
+link sql_stream_store_crypto_mssql ../../../../SQLEncryptedStreamStore_erlang/apps/sql_stream_store_crypto_mssql
+
+missing=0
+for name in \
+    sql_stream_store_actors \
+    sql_stream_store_actors_postgres \
+    sql_stream_store_postgres \
+    sql_stream_store_crypto \
+    sql_stream_store_crypto_postgres
+do
+    if [ ! -d "$root/_checkouts/$name/src" ]; then
+        echo "checkout $name does not resolve" >&2
+        missing=1
+    fi
+done
+exit "$missing"

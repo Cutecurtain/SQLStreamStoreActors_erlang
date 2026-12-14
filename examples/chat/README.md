@@ -1,0 +1,53 @@
+# Chat
+
+A lobby on a persisted actor. Messages are events. Typing is not. Restart folds the stream. The history is the fold. The process is not.
+
+Two shells, from this directory.
+
+```
+./server sqlite
+./client Alice
+./client Bob
+```
+
+`./server` takes the dialect and, optionally, `encrypted`.
+
+```
+./server postgres
+./server postgres encrypted
+./server mysql
+./server mysql encrypted
+./server mssql
+./server mssql encrypted
+./server sqlite
+./server sqlite encrypted
+```
+
+Postgres, MySQL, and SQL Server containers are started if they are not already running. They are left running. SQL Server needs ODBC Driver 18. SQLite files are `data/chat.sqlite` and `data/chat_enc.sqlite`. Plain and encrypted do not share a database. A wrapped read of a plaintext stream fails, and the reverse is an envelope, not a message.
+
+The client joins with any name. It is given the history. The first keystroke tells the other clients that this one is typing. Enter sends. That line is a `state` event. Typing is not.
+
+On the server shell:
+
+```
+crash
+```
+
+That kills the room actor. The hub starts it again. `init/1` returns an empty list. `fold/2` reads the stream. The messages are back. Typing is gone. The sockets stay up, so the clients are told.
+
+Ctrl-C the server process and run `./server` the same way. The clients wait and join again. The new process was not given the old list. It folded the stream.
+
+`history` prints the fold. The stream version is ahead of the message count. Claims and renewals are on the same stream. They are not messages.
+
+`chat_room` is the callback. The cursor is the dialect adapter. Encryption is the wrapper around the store. The cursor does not go through the wrapper. The actor does not branch on either.
+
+This directory is its own rebar3 project. Do not compile it from the repository root. That lock would pin every driver. `script/prepare` links checkouts of this repository and the sibling store and crypto repos. Drivers come from Hex.
+
+## Scripted check
+
+```
+./smoke sqlite
+./smoke postgres encrypted
+```
+
+Same protocol as the client, no terminal. It says a line, sends typing, crashes the actor, and reads the history back from a new process. The smoke stream is `smoke`, not `lobby`.

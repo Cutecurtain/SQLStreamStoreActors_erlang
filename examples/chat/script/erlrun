@@ -1,0 +1,12 @@
+#!/bin/sh
+# Compile, then run chat:main/1. Arguments are strings, not atoms.
+set -eu
+root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+cd "$root"
+"$root/script/prepare"
+rebar3 compile
+export CHAT_HOME="$root"
+# Checkout ebin dirs are not all on `rebar3 path`. A transitive checkout
+# is compiled and then left off the path. Take every ebin.
+# shellcheck disable=SC2046
+exec erl -noshell +pc unicode -pa $(find "$root/_build/default" -type d -name ebin) -run chat main "$@"

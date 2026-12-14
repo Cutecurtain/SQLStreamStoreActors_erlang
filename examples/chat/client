@@ -1,0 +1,6 @@
+#!/bin/sh
+# raw mode swallows Ctrl-C. Restore the terminal if the VM dies.
+set -eu
+root=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+trap 'stty sane >/dev/null 2>&1 || true' EXIT INT TERM
+"$root/script/erlrun" client "$@"

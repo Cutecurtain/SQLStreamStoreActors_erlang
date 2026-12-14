@@ -78,6 +78,10 @@ ok = sql_stream_store_crypto:ensure_schema(Store).
 
 `crypto_shred` deletes the key. A later start of that id does not run. A supervisor whose child key is gone appends `child_closed` on its own stream and stays up. `shred_tree/2` shreds children first, then the parent. A process that is already running is not stopped.
 
+# Example
+
+[examples/chat](examples/chat/README.md) is a lobby. The server command picks the dialect and whether the store is wrapped. A client joins with a name, reads the history, and sees who is typing. `crash` kills the room actor. The next start folds that stream. The messages are there. Typing is not. It was never written.
+
 # Building
 
 ```
