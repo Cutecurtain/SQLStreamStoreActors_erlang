@@ -2,9 +2,10 @@
 %% @doc Scripted clients. No terminal.
 %%
 %% Says a line, sends typing, kills the room actor, and checks the history.
-%% Then starts a new hub on the same store. The new process was not given
-%% the history. It reads it from the stream. Typing is not in that history.
-%% <<"child_opened">> is on the parent stream. <<"said">> is on the child.
+%% Join, leave, typing, idle, and said are on the room stream. Then starts
+%% a new hub on the same store. The new process was not given the history.
+%% It reads it from the stream. <<"child_opened">> is on the parent stream.
+%% The chat facts are on the child.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -48,16 +49,22 @@ check(#{store := Store, cursor := Cursor}) ->
         {typing, <<"alice">>} = recv(Bob),
         timeout = recv(Alice, 300),
         {ok, History, Version} = chat_hub:crash(Hub),
-        true = lists:member({<<"alice">>, Text}, History),
+        true = lists:member({said, <<"alice">>, Text}, History),
+        true = lists:member({joined, <<"alice">>}, History),
+        true = lists:member({joined, <<"bob">>}, History),
+        true = lists:member({typing, <<"alice">>}, History),
+        true = lists:member({idle, <<"alice">>}, History),
         true = Version > length(History),
         {rebuilt, Wire} = recv(Alice),
         {rebuilt, Wire} = recv(Bob),
         true = lists:member({msg, <<"alice">>, Text}, Wire),
+        true = lists:member({typing, <<"alice">>}, Wire),
+        true = lists:member({idle, <<"alice">>}, Wire),
         false = lists:any(fun
             ({msg, _, <<"typing">>}) -> true;
             (_) -> false
         end, Wire),
-        io:format("history ~b message(s), stream version ~b~n", [length(History), Version]),
+        io:format("history ~b event(s), stream version ~b~n", [length(History), Version]),
         ok = chat_hub:stop(Hub),
         {ok, Hub2} = chat_hub:start_link(Store, Cursor, #{
             port => 0,
@@ -68,6 +75,9 @@ check(#{store := Store, cursor := Cursor}) ->
             Port2 = chat_hub:port(Hub2),
             {ok, _Alice2, Again, _Present, _Typing} = join_full(Port2, <<"alice">>),
             true = lists:member({msg, <<"alice">>, Text}, Again),
+            true = lists:member({joined, <<"alice">>}, Again),
+            true = lists:member({typing, <<"alice">>}, Again),
+            true = lists:member({idle, <<"alice">>}, Again),
             io:format("new process read the same line~n")
         after
             chat_hub:stop(Hub2)
@@ -80,7 +90,15 @@ check(#{store := Store, cursor := Cursor}) ->
     Child = types(messages(Store, <<"smoke/room">>)),
     true = lists:member(<<"child_opened">>, Parent),
     false = lists:member(<<"said">>, Parent),
+    false = lists:member(<<"joined">>, Parent),
+    false = lists:member(<<"left">>, Parent),
+    false = lists:member(<<"typing">>, Parent),
+    false = lists:member(<<"idle">>, Parent),
     true = lists:member(<<"said">>, Child),
+    true = lists:member(<<"joined">>, Child),
+    true = lists:member(<<"left">>, Child),
+    true = lists:member(<<"typing">>, Child),
+    true = lists:member(<<"idle">>, Child),
     false = lists:member(<<"child_opened">>, Child),
     ok.
 

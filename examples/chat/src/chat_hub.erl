@@ -1,10 +1,12 @@
 %%%-------------------------------------------------------------------
 %% @doc Connected clients and who is typing.
 %%
-%% This process is who is here and who is typing. The lobby supervisor
-%% owns the room. Killing the room does not drop the sockets. The tree
-%% starts the room again and this process tells the clients. Typing is
-%% cleared. It was never written.
+%% This process is who is here and who is typing right now. The lobby
+%% supervisor owns the room. Join, leave, typing, idle, and said are
+%% facts on that room. Killing the room does not drop the sockets. The
+%% tree starts the room again. This process records idle for anyone
+%% who was typing, then tells the clients. A new socket reads that
+%% history back.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -147,6 +149,7 @@ handle_info(_Info, State) ->
 
 terminate(_Reason, State) ->
     close_listen(State),
+    record_gone(State),
     stop_lobby(maps:get(lobby, State, undefined)),
     ok.
 
@@ -162,16 +165,21 @@ handle_join(Conn, Name0, State) ->
                 true ->
                     {reply, {error, taken}, State};
                 false ->
-                    Mon = monitor(process, Conn),
-                    Clients = maps:put(Conn, Name, maps:get(clients, State)),
-                    Mons = maps:put(Conn, Mon, maps:get(mons, State)),
-                    History = read_history(State),
-                    Present = [N || {Pid, N} <- maps:to_list(Clients), Pid =/= Conn],
-                    Typing = maps:keys(maps:get(typing, State)),
-                    Welcome = {welcome, wire(History), lists:sort(Present), lists:sort(Typing)},
-                    broadcast({joined, Name}, Clients, Conn),
-                    log(State, "joined ~ts~n", [Name]),
-                    {reply, {ok, Welcome}, State#{clients => Clients, mons => Mons}}
+                    case command_room(State, {join, Name}) of
+                        ok ->
+                            Mon = monitor(process, Conn),
+                            Clients = maps:put(Conn, Name, maps:get(clients, State)),
+                            Mons = maps:put(Conn, Mon, maps:get(mons, State)),
+                            History = read_history(State),
+                            Present = [N || {Pid, N} <- maps:to_list(Clients), Pid =/= Conn],
+                            Typing = maps:keys(maps:get(typing, State)),
+                            Welcome = {welcome, wire(History), lists:sort(Present), lists:sort(Typing)},
+                            broadcast({joined, Name}, Clients, Conn),
+                            log(State, "joined ~ts~n", [Name]),
+                            {reply, {ok, Welcome}, State#{clients => Clients, mons => Mons}};
+                        {error, Reason} ->
+                            {reply, {error, Reason}, State}
+                    end
             end
     end.
 
@@ -210,9 +218,14 @@ note_typing(Conn, State) ->
                 true ->
                     State;
                 false ->
-                    broadcast({typing, Name}, maps:get(clients, State), Conn),
-                    log(State, "~ts is typing~n", [Name]),
-                    State#{typing => Typing#{Name => true}}
+                    case command_room(State, {typing, Name}) of
+                        ok ->
+                            broadcast({typing, Name}, maps:get(clients, State), Conn),
+                            log(State, "~ts is typing~n", [Name]),
+                            State#{typing => Typing#{Name => true}};
+                        {error, _Reason} ->
+                            State
+                    end
             end
     end.
 
@@ -225,14 +238,43 @@ note_idle(Conn, State) ->
     end.
 
 clear_typing(Name, Except, State) ->
-    Typing = maps:get(typing, State),
-    case maps:is_key(Name, Typing) of
+    case write_idle(Name, State) of
         false ->
             State;
         true ->
             broadcast({idle, Name}, maps:get(clients, State), Except),
-            State#{typing => maps:remove(Name, Typing)}
+            State#{typing => maps:remove(Name, maps:get(typing, State))}
     end.
+
+%% Crash tells the clients with `rebuilt`, so it records the stop
+%% without a second live `idle`.
+stop_typing(State) ->
+    Names = maps:keys(maps:get(typing, State)),
+    lists:foreach(fun(Name) -> write_idle(Name, State) end, Names),
+    State#{typing => #{}}.
+
+write_idle(Name, State) ->
+    Typing = maps:get(typing, State),
+    case maps:is_key(Name, Typing) of
+        false ->
+            false;
+        true ->
+            case command_room(State, {idle, Name}) of
+                ok ->
+                    true;
+                {error, _Reason} ->
+                    false
+            end
+    end.
+
+record_gone(State) ->
+    Names = maps:values(maps:get(clients, State)),
+    lists:foldl(fun(Name, Acc) ->
+        Acc1 = clear_typing(Name, none, Acc),
+        _ = command_room(Acc1, {leave, Name}),
+        Acc1
+    end, State, Names),
+    ok.
 
 drop(Conn, State) ->
     Mons = case maps:take(Conn, maps:get(mons, State)) of
@@ -248,6 +290,7 @@ drop(Conn, State) ->
         {Name, Clients} ->
             State1 = State#{clients => Clients, mons => Mons},
             State2 = clear_typing(Name, Conn, State1),
+            _ = command_room(State2, {leave, Name}),
             broadcast({left, Name}, maps:get(clients, State2), none),
             log(State2, "left ~ts~n", [Name]),
             State2
@@ -256,6 +299,7 @@ drop(Conn, State) ->
 %% Kill the room, not the lobby. The tree restarts that child. Wait for
 %% the new name. Do not start another room.
 crash_room(#{room := Room, id := Id} = State) when is_pid(Room) ->
+    State1 = stop_typing(State),
     ChildId = child_id(Id),
     unregister_child(ChildId, Room),
     Mon = monitor(process, Room),
@@ -273,10 +317,10 @@ crash_room(#{room := Room, id := Id} = State) when is_pid(Room) ->
             History = sql_stream_store_actors:command(NewRoom, history),
             Version = sql_stream_store_actors:version(NewRoom),
             true = is_list(History),
-            broadcast({rebuilt, wire(History)}, maps:get(clients, State), none),
-            {ok, State#{room => NewRoom, typing => #{}}, History, Version};
+            broadcast({rebuilt, wire(History)}, maps:get(clients, State1), none),
+            {ok, State1#{room => NewRoom, typing => #{}}, History, Version};
         {error, Reason} ->
-            {error, Reason, State#{room => undefined}}
+            {error, Reason, State1#{room => undefined}}
     end;
 crash_room(State) ->
     {error, restarting, State}.
@@ -429,7 +473,23 @@ status_of(State) ->
     }.
 
 wire(History) ->
-    [{msg, From, Text} || {From, Text} <- History].
+    [wire_one(Event) || Event <- History].
+
+wire_one({said, From, Text}) ->
+    {msg, From, Text};
+wire_one({joined, Name}) ->
+    {joined, Name};
+wire_one({left, Name}) ->
+    {left, Name};
+wire_one({typing, Name}) ->
+    {typing, Name};
+wire_one({idle, Name}) ->
+    {idle, Name}.
+
+command_room(#{room := Room}, Command) when is_pid(Room) ->
+    sql_stream_store_actors:command(Room, Command);
+command_room(_, _Command) ->
+    {error, restarting}.
 
 broadcast(Term, Clients, Except) ->
     maps:foreach(fun(Pid, _Name) ->

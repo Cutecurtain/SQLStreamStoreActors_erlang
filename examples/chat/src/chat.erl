@@ -126,7 +126,7 @@ crash(Hub) ->
     io:format("killing the room actor~n"),
     case chat_hub:crash(Hub) of
         {ok, History, Version} ->
-            io:format("room has ~b message(s). stream version ~b~n", [length(History), Version]),
+            io:format("room has ~b event(s). stream version ~b~n", [length(History), Version]),
             io:format("claims and renewals are in that version. they are not messages.~n"),
             print_messages(History);
         {error, Reason} ->
@@ -145,13 +145,24 @@ banner(#{dialect := Dialect, mode := Mode, where := Where} = World) ->
     end.
 
 print_status(#{history := History, version := Version}) ->
-    io:format("~b message(s), stream version ~b~n", [length(History), Version]),
+    io:format("~b event(s), stream version ~b~n", [length(History), Version]),
     print_messages(History).
 
 print_messages(History) ->
-    lists:foreach(fun({From, Text}) ->
-        io:format("[~ts] ~ts~n", [From, Text])
-    end, History).
+    lists:foreach(fun print_event/1, History).
+
+print_event({said, From, Text}) ->
+    io:format("[~ts] ~ts~n", [From, Text]);
+print_event({joined, Name}) ->
+    io:format("~ts joined~n", [Name]);
+print_event({left, Name}) ->
+    io:format("~ts left~n", [Name]);
+print_event({typing, Name}) ->
+    io:format("~ts is typing~n", [Name]);
+print_event({idle, Name}) ->
+    io:format("~ts stopped typing~n", [Name]);
+print_event(Other) ->
+    io:format("~p~n", [Other]).
 
 names([]) ->
     "(nobody)";

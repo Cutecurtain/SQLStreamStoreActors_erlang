@@ -335,10 +335,21 @@ print_history([]) ->
     io:format("(no messages yet)~n");
 print_history(History) ->
     io:format("--- history (~b) ---~n", [length(History)]),
-    lists:foreach(fun({msg, From, Text}) ->
-        io:format("[~ts] ~ts~n", [From, Text])
-    end, History),
+    lists:foreach(fun print_line/1, History),
     io:format("---~n").
+
+print_line({msg, From, Text}) ->
+    io:format("[~ts] ~ts~n", [From, Text]);
+print_line({joined, Name}) ->
+    io:format("~ts joined~n", [Name]);
+print_line({left, Name}) ->
+    io:format("~ts left~n", [Name]);
+print_line({typing, Name}) ->
+    io:format("~ts is typing~n", [Name]);
+print_line({idle, Name}) ->
+    io:format("~ts stopped typing~n", [Name]);
+print_line(Other) ->
+    io:format("~p~n", [Other]).
 
 print_present(Present, Typing) ->
     io:format("online: ~ts~n", [names(Present)]),
