@@ -1,0 +1,19 @@
+#!/bin/sh
+# Remove the chat container for a dialect. A missing container is already
+# gone. SQLite has none. The volume is left so the next start can fold.
+set -eu
+case "${1:-}" in
+    postgres)
+        name=sql-stream-store-chat-postgres
+        ;;
+    mysql)
+        name=sql-stream-store-chat-mysql
+        ;;
+    mssql)
+        name=sql-stream-store-chat-mssql
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+docker rm -f "$name" >/dev/null 2>&1 || true

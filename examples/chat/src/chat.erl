@@ -63,6 +63,7 @@ boot(Dialect, Mode) ->
                     chat_store:stop(World),
                     halt(0);
                 {error, Reason} ->
+                    chat_store:stop(World),
                     fail(Reason)
             end;
         {error, Reason} ->
@@ -132,10 +133,16 @@ crash(Hub) ->
             io:format("restart failed: ~p~n", [Reason])
     end.
 
-banner(#{dialect := Dialect, mode := Mode, where := Where}) ->
+banner(#{dialect := Dialect, mode := Mode, where := Where} = World) ->
     io:format("lobby~n"),
     io:format("  ~s, ~s, ~s~n", [Dialect, mode_label(Mode), Where]),
-    io:format("  listen 127.0.0.1:~b~n", [port()]).
+    io:format("  listen 127.0.0.1:~b~n", [port()]),
+    case maps:get(container, World, undefined) of
+        undefined ->
+            ok;
+        _Name ->
+            io:format("  container removed when this process exits~n")
+    end.
 
 print_status(#{history := History, version := Version}) ->
     io:format("~b message(s), stream version ~b~n", [length(History), Version]),

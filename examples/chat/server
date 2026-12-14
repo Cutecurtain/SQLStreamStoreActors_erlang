@@ -1,4 +1,11 @@
 #!/bin/sh
+# Do not exec. The trap has to run when the VM is killed.
 set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
-exec "$root/script/erlrun" server "$@"
+dialect=${1:-}
+cleanup() {
+    "$root/script/remove-container" "$dialect" || true
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT TERM
+"$root/script/erlrun" server "$@"

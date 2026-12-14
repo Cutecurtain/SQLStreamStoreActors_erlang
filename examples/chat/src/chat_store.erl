@@ -6,8 +6,9 @@
 %% do not share a database. A wrapped read of plaintext fails. A plain
 %% read of an envelope is not a message.
 %%
-%% Containers are started if missing and left running. The next server
-%% start folds the same database. This module does not drop it.
+%% The container is removed when this process finishes. A volume keeps
+%% the database, so the next start folds the same stream. SQLite has no
+%% container. The file stays.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -45,12 +46,14 @@ start(Dialect, Mode) ->
             Ok
     catch
         Class:Reason:Stack ->
+            remove_container(container_name(Dialect)),
             {error, {Class, Reason, Stack}}
     end.
 
 -spec stop(map()) -> ok.
-stop(#{store := Store}) ->
+stop(#{store := Store} = World) ->
     _ = sql_stream_store:dispose(Store),
+    remove_container(maps:get(container, World, undefined)),
     ok.
 
 start_1(postgres, Mode) ->
@@ -62,6 +65,7 @@ start_1(postgres, Mode) ->
     ok = ensure_container(?PG_NAME, [
         "-p", port_map(?PG_PORT, 5432),
         "-e", "POSTGRES_HOST_AUTH_METHOD=trust",
+        "-v", volume(?PG_NAME, "/var/lib/postgresql/data"),
         ?PG_IMAGE,
         "-N", "500"
     ]),
@@ -97,6 +101,7 @@ start_1(mysql, Mode) ->
     ok = ensure_container(?MY_NAME, [
         "-p", port_map(?MY_PORT, 3306),
         "-e", "MYSQL_ALLOW_EMPTY_PASSWORD=1",
+        "-v", volume(?MY_NAME, "/var/lib/mysql"),
         ?MY_IMAGE
     ]),
     ok = wait(90, fun my_probe/0, "mysql"),
@@ -142,6 +147,7 @@ start_1(mssql, Mode) ->
         "-p", port_map(?MS_PORT, 1433),
         "-e", "ACCEPT_EULA=Y",
         "-e", "SA_PASSWORD=" ++ ?MS_PASSWORD,
+        "-v", volume(?MS_NAME, "/var/opt/mssql"),
         ?MS_IMAGE
     ]),
     ok = wait(180, fun ms_probe/0, "sql server"),
@@ -172,8 +178,17 @@ world(Dialect, Mode, Store, Cursor, Where) ->
         encrypted => Mode =:= encrypted,
         store => Store,
         cursor => Cursor,
-        where => Where
+        where => Where,
+        container => container_name(Dialect)
     }.
+
+container_name(postgres) -> ?PG_NAME;
+container_name(mysql) -> ?MY_NAME;
+container_name(mssql) -> ?MS_NAME;
+container_name(sqlite) -> undefined.
+
+volume(Name, Path) ->
+    Name ++ ":" ++ Path.
 
 maybe_wrap(EventStore, plain, _Keys, _Apps) ->
     {ok, EventStore};
@@ -227,7 +242,8 @@ ms_where(Database) ->
 port_map(Host, Container) ->
     integer_to_list(Host) ++ ":" ++ integer_to_list(Container).
 
-%% Containers stay up. A second server start reuses the database.
+%% A stopped container is started again. Exit removes it. The volume
+%% is not removed, so the next create folds the same database.
 ensure_container(Name, RunArgs) ->
     case container_state(Name) of
         running ->
@@ -240,6 +256,15 @@ ensure_container(Name, RunArgs) ->
             io:format("creating ~s~n", [Name]),
             {ok, _} = docker(["run", "-d", "--name", Name | RunArgs]),
             ok
+    end.
+
+remove_container(undefined) ->
+    ok;
+remove_container(Name) when is_list(Name) ->
+    try docker(["rm", "-f", Name]) of
+        _ -> ok
+    catch
+        _:_ -> ok
     end.
 
 container_state(Name) ->

@@ -23,7 +23,7 @@ Two shells, from this directory.
 ./server sqlite encrypted
 ```
 
-Postgres, MySQL, and SQL Server containers are started if they are not already running. They are left running. SQL Server needs ODBC Driver 18. SQLite files are `data/chat.sqlite` and `data/chat_enc.sqlite`. Plain and encrypted do not share a database. A wrapped read of a plaintext stream fails, and the reverse is an envelope, not a message.
+Postgres, MySQL, and SQL Server containers are started if they are not already running. The container is removed when `./server` or `./smoke` exits, including Ctrl-C. A volume keeps the database, so the next start folds the same stream. SQL Server needs ODBC Driver 18. SQLite has no container. The files stay in `data/`. Plain and encrypted do not share a database. A wrapped read of a plaintext stream fails, and the reverse is an envelope, not a message.
 
 The client joins with any name. It is given the history. The first keystroke tells the other clients that this one is typing. Enter sends. That line is a `state` event. Typing is not.
 
