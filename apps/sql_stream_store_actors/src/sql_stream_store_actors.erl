@@ -5,6 +5,31 @@
 %% Boot starts the store, optionally wraps it, starts the cursor
 %% adapter against the same database, and passes both handles in.
 %% Actor code calls `sql_stream_store:*` and does not branch.
+%%
+%% `start_link/1` reads the callback module's `behaviour` attribute,
+%% and `behavior` the same way. Exactly one of
+%% `sql_stream_store_actors_gen_server`,
+%% `sql_stream_store_actors_gen_statem`,
+%% `sql_stream_store_actors_supervisor`. Zero, two, or a missing
+%% module is `{error, {start_failed, #{kind => <<"start_failed">>}}}`.
+%% It is not an edge. `kind/0` is not called.
+%%
+%% One `start_supervised/1`. It resolves the shell the same way. If
+%% that module is not loaded or does not export `start/1`, the same
+%% `start_failed`. Otherwise `Shell:start(Opts)` (`gen_server:start` /
+%% `gen_statem:start`, not `start_link`). Link only after `{ok, Pid}`,
+%% then `gen_server:call(Pid, sync, infinity)`. A failed init does not
+%% exit the caller. `{error, {already_started, Pid}}` from `start_link`
+%% is `{already_started, Pid}`. `start_supervised` itself returns the
+%% error tuple. The tree's `outcome/1` depends on
+%% `{error, {already_started, Pid}}`.
+%%
+%% Callers do not name the shell. Calls are `gen_server:call` to the
+%% pid or `{via, global, Id}` with the same request tuples:
+%% `{command, Command}`, `{open_child, ChildId, Module, Args}`,
+%% `{close_child, ChildId}`, `close`, `fold`, `version`, `directory`,
+%% `which_children`, `sync`. `close_stream/2` and `claim/3` do not
+%% need a process.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -14,6 +39,7 @@
     start/2,
     stop/1,
     start_link/1,
+    start_supervised/1,
     command/2,
     open_child/4,
     close_child/2,
@@ -36,38 +62,116 @@ start(_StartType, _StartArgs) ->
 stop(_State) ->
     ok.
 
-start_link(Opts) ->
-    sql_stream_store_actors_server:start_link(Opts).
+-spec start_link(map()) ->
+    {ok, pid()} | {already_started, pid()} | {error, term()}.
+start_link(Opts) when is_map(Opts) ->
+    case start_supervised(Opts) of
+        {error, {already_started, Pid}} when is_pid(Pid) ->
+            {already_started, Pid};
+        Other ->
+            Other
+    end.
 
-command(Ref, Command) ->
-    sql_stream_store_actors_server:command(Ref, Command).
+%% The tree child spec starts through this function. Do not copy it
+%% into a shell.
+-spec start_supervised(map()) -> {ok, pid()} | {error, term()}.
+start_supervised(Opts) when is_map(Opts) ->
+    case shell_for(Opts) of
+        {ok, Shell} ->
+            case Shell:start(Opts) of
+                {ok, Pid} when is_pid(Pid) ->
+                    link(Pid),
+                    sync_started(Pid);
+                {error, _} = Error ->
+                    Error;
+                Other ->
+                    {error, Other}
+            end;
+        {error, start_failed} ->
+            {error, {start_failed, #{kind => <<"start_failed">>}}}
+    end.
 
-open_child(Pid, ChildId, Module, Args) ->
-    sql_stream_store_actors_server:open_child(Pid, ChildId, Module, Args).
+shell_for(Opts) ->
+    case maps:find(module, Opts) of
+        {ok, Module} ->
+            case sql_stream_store_actors_runtime:callback_shell(Module) of
+                {ok, Shell} ->
+                    case exports_start(Shell) of
+                        true ->
+                            {ok, Shell};
+                        false ->
+                            {error, start_failed}
+                    end;
+                {error, start_failed} ->
+                    {error, start_failed}
+            end;
+        error ->
+            {error, start_failed}
+    end.
 
-close_child(Pid, ChildId) ->
-    sql_stream_store_actors_server:close_child(Pid, ChildId).
+exports_start(Shell) ->
+    case code:ensure_loaded(Shell) of
+        {module, Shell} ->
+            erlang:function_exported(Shell, start, 1);
+        {error, _} ->
+            false
+    end.
 
-close(Pid) ->
-    sql_stream_store_actors_server:close(Pid).
+sync_started(Pid) ->
+    try gen_server:call(Pid, sync, infinity) of
+        ok ->
+            {ok, Pid}
+    catch
+        exit:Reason ->
+            unlink(Pid),
+            exit(Pid, shutdown),
+            {error, Reason}
+    end.
 
-close_stream(Store, Id) ->
-    sql_stream_store_actors_server:close_stream(Store, Id).
+-spec command(pid() | binary(), term()) -> term().
+command(Pid, Command) when is_pid(Pid) ->
+    gen_server:call(Pid, {command, Command}, infinity);
+command(Id, Command) when is_binary(Id) ->
+    gen_server:call({via, global, Id}, {command, Command}, infinity).
 
-fold(Pid) ->
-    sql_stream_store_actors_server:fold(Pid).
+-spec open_child(pid(), binary(), module(), term()) -> ok | {error, term()}.
+open_child(Pid, ChildId, Module, Args) when is_pid(Pid), is_binary(ChildId), is_atom(Module) ->
+    gen_server:call(Pid, {open_child, ChildId, Module, Args}, infinity).
 
-version(Pid) ->
-    sql_stream_store_actors_server:version(Pid).
+-spec close_child(pid(), binary()) -> ok | {error, term()}.
+close_child(Pid, ChildId) when is_pid(Pid), is_binary(ChildId) ->
+    gen_server:call(Pid, {close_child, ChildId}, infinity).
 
-directory(Pid) ->
-    sql_stream_store_actors_server:directory(Pid).
+-spec close(pid()) -> ok | {error, term()}.
+close(Pid) when is_pid(Pid) ->
+    gen_server:call(Pid, close, infinity).
 
-which_children(Pid) ->
-    sql_stream_store_actors_server:which_children(Pid).
+%% Closing an already closed stream appends nothing.
+-spec close_stream(sql_stream_store:store(), binary()) -> ok | {error, term()}.
+close_stream(Store, Id) when is_binary(Id) ->
+    sql_stream_store_actors_runtime:close_stream(Store, Id).
 
-claim(Store, Id, Opts) ->
-    sql_stream_store_actors_server:claim(Store, Id, Opts).
+%% Behaviour-module handler state. Not the extras.
+-spec fold(pid()) -> term().
+fold(Pid) when is_pid(Pid) ->
+    gen_server:call(Pid, fold, infinity).
+
+-spec version(pid()) -> integer().
+version(Pid) when is_pid(Pid) ->
+    gen_server:call(Pid, version, infinity).
+
+-spec directory(pid()) -> map().
+directory(Pid) when is_pid(Pid) ->
+    gen_server:call(Pid, directory, infinity).
+
+-spec which_children(pid()) -> [{term(), pid() | undefined, worker, [module()]}].
+which_children(Pid) when is_pid(Pid) ->
+    gen_server:call(Pid, which_children, infinity).
+
+-spec claim(sql_stream_store:store(), binary(), map()) ->
+    ok | {already_started, pid()} | {error, term()}.
+claim(Store, Id, Opts) when is_binary(Id), is_map(Opts) ->
+    sql_stream_store_actors_runtime:claim(Store, Id, Opts).
 
 %% Fold the directory, shred every child, then shred this stream.
 %% Parent last. A failure leaves the parent readable so a retry can

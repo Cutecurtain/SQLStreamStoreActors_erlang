@@ -1,104 +1,174 @@
 %%%-------------------------------------------------------------------
-%% @doc One process per actor. The fold is the state. The pid is not.
+%% @doc Shared actor runtime. Not a process.
 %%
-%% `init` reads the tail before any forward read, then folds, then
-%% registers, then appends the claim. A taken name stops without
-%% appending. `wrong_expected_version` unregisters and stops.
+%% Shell contract. Later shells call this and do not edit it.
 %%
-%% Quarantine release runs in `handle_continue`, after this process is
-%% up. A failed release does not exit `init` and does not restart this
-%% process.
+%% `Shell:start/1` is `gen_server:start(Shell, Opts, [])` or
+%% `gen_statem:start(Shell, Opts, [])` with no name and no link.
+%%
+%% Shell `init` calls `boot/1`. `{ok, State}` becomes
+%% `{ok, State, {continue, release}}`. `{stop, Reason}` becomes
+%% `{stop, Reason}`.
+%%
+%% `handle_continue(release, State)` calls `release/1`. Sync is a
+%% normal call, so it runs after continue. Reply `ok` to `sync`.
+%% No other work.
+%%
+%% `handle_info({gen_event_EXIT, _, Reason}, State)` stops the shell.
+%% `on_handler_exit/2` is that stop.
+%%
+%% `handle_info(renew, State)` calls `renew/1`. `{ok, State}` and
+%% `{reschedule, State}` stay up. `{lost, State}` is `{stop, normal, State}`.
+%%
+%% A shell reads handler state with `handler_state/1`, calls the user
+%% callback, then `append_facts/2`. It does not reply success if
+%% `append_facts` returns a stop. `{stop, normal, {error,
+%% wrong_expected_version}, State}` is the gen_server stop-and-reply.
+%% `{stop, {fold_failed, Ref}, State}` stops without a success reply
+%% and does not write poison. The next boot does.
+%%
+%% `open_child/4`, `close_child/2`, and `close/1` return the same
+%% reply and stop tuples the server used. A gen_server shell returns
+%% the tuple. A gen_statem shell translates it.
+%%
+%% `fold` replies with `handler_state/1`. That is the behaviour
+%% module only, not extras. `version`, `directory`, and
+%% `which_children` reply with those functions.
+%%
+%% Request tuples, unchanged: `{command, Command}`,
+%% `{open_child, ChildId, Module, Args}`, `{close_child, ChildId}`,
+%% `close`, `fold`, `version`, `directory`, `which_children`, `sync`.
+%%
+%% `directory/1` is the only read. It reads the directory handler
+%% when that handler is installed. An edge has no handler, so the
+%% call is #{}. Cursor bounds and child start use that read. Do not
+%% keep a second map.
+%%
+%% The library does not write type `<<"state">>`. `kind/0` and
+%% `fold/2` are not called.
 %% @end
 %%%-------------------------------------------------------------------
 
--module(sql_stream_store_actors_server).
-
--behaviour(gen_server).
+-module(sql_stream_store_actors_runtime).
 
 -include_lib("sql_stream_store_common/include/sql_stream_store.hrl").
 
 -export([
-    start_link/1,
-    start_supervised/1,
-    command/2,
-    open_child/4,
-    close_child/2,
-    close/1,
-    close_stream/2,
-    fold/1,
+    boot/1,
+    release/1,
+    append_facts/2,
+    handler_state/1,
     version/1,
     directory/1,
     which_children/1,
-    claim/3
-]).
-
--export([
-    init/1,
-    handle_continue/2,
-    handle_call/3,
-    handle_cast/2,
-    handle_info/2,
-    terminate/2,
-    code_change/3
+    open_child/4,
+    close_child/2,
+    close/1,
+    renew/1,
+    on_handler_exit/2,
+    terminate/1,
+    close_stream/2,
+    claim/3,
+    child_spec/2,
+    callback_shell/1
 ]).
 
 -define(LEASE_MS, 60000).
 -define(RENEW_MS, 30000).
+-define(BEHAVIOUR_HANDLER, {sql_stream_store_actors_handler, behaviour}).
 
--spec start_link(map()) ->
-    {ok, pid()} | {already_started, pid()} | {error, term()}.
-start_link(Opts) when is_map(Opts) ->
-    case start_supervised(Opts) of
-        {error, {already_started, Pid}} when is_pid(Pid) ->
-            {already_started, Pid};
-        Other ->
-            Other
+-spec boot(map()) -> {ok, map()} | {stop, term()}.
+boot(Opts) when is_map(Opts) ->
+    prepare(Opts).
+
+-spec release(map()) -> map().
+release(State) ->
+    Ids = maps:get(release_ids, State, []),
+    State1 = release_all(Ids, State),
+    schedule_renew(State1#{release_ids => []}).
+
+-spec append_facts(map(), [{binary(), term()}]) ->
+    {ok, map()} |
+    {error, reserved_type} |
+    {error, term()} |
+    {stop, term(), map()} |
+    {stop, normal, {error, wrong_expected_version}, map()}.
+append_facts(State, []) ->
+    {ok, State};
+append_facts(State, Events) when is_list(Events) ->
+    case lists:any(fun({Type, _Body}) -> reserved(maps:get(kind, State), Type) end, Events) of
+        true ->
+            {error, reserved_type};
+        false ->
+            append_user(State, Events)
     end.
 
-%% `gen_server:start/3` so a failed `init` does not exit the caller.
-%% Link only after success. Supervisors trap exits; callers do not.
-%%
-%% Release runs in `handle_continue`, after `init` has returned, so a
-%% failed release is not an exit of `init`. This call waits for that
-%% continue. Otherwise `start_link` returns before the attempt appends.
--spec start_supervised(map()) -> {ok, pid()} | {error, term()}.
-start_supervised(Opts) when is_map(Opts) ->
-    case gen_server:start(?MODULE, Opts, []) of
-        {ok, Pid} ->
-            link(Pid),
-            sync_started(Pid);
-        {error, _} = Error ->
-            Error
-    end.
+-spec handler_state(map()) -> term().
+handler_state(#{manager := Manager}) when is_pid(Manager) ->
+    gen_event:call(Manager, ?BEHAVIOUR_HANDLER, state, infinity).
 
-sync_started(Pid) ->
-    try gen_server:call(Pid, sync, infinity) of
-        ok ->
-            {ok, Pid}
+-spec version(map()) -> integer().
+version(State) ->
+    maps:get(expected, State).
+
+%% Only read. The directory handler owns the map. No handler is #{}.
+%% Do not fork the rules.
+-spec directory(map()) -> map().
+directory(#{manager := Manager}) when is_pid(Manager) ->
+    try gen_event:call(Manager, sql_stream_store_actors_directory:handler_id(), state, infinity) of
+        Directory when is_map(Directory) ->
+            Directory;
+        _ ->
+            #{}
     catch
-        exit:Reason ->
-            unlink(Pid),
-            exit(Pid, shutdown),
-            {error, Reason}
+        _:_ ->
+            #{}
+    end;
+directory(_) ->
+    #{}.
+
+-spec which_children(map()) -> [{term(), pid() | undefined, worker, [module()]}].
+which_children(State) ->
+    tree_children(State).
+
+-spec open_child(map(), binary(), module(), term()) ->
+    {reply, term(), map()} | {stop, normal, term(), map()}.
+open_child(State, ChildId, Module, Args) ->
+    handle_open(ChildId, Module, Args, State).
+
+-spec close_child(map(), binary()) ->
+    {reply, term(), map()} | {stop, normal, term(), map()}.
+close_child(State, ChildId) ->
+    handle_close_child(ChildId, State).
+
+-spec close(map()) ->
+    {reply, term(), map()} | {stop, normal, term(), map()}.
+close(State) ->
+    handle_close(State).
+
+-spec renew(map()) -> {ok, map()} | {lost, map()} | {reschedule, map()}.
+renew(State) ->
+    case append_type(State, <<"renewed">>) of
+        {ok, State1} ->
+            {ok, schedule_renew(State1)};
+        {error, wrong_expected_version} ->
+            lost(State),
+            {lost, State};
+        {error, _Reason} ->
+            {reschedule, schedule_renew(State)}
     end.
 
--spec command(pid() | binary(), term()) -> term().
-command(Pid, Command) when is_pid(Pid) ->
-    gen_server:call(Pid, {command, Command}, infinity);
-command(Id, Command) when is_binary(Id) ->
-    gen_server:call({via, global, Id}, {command, Command}, infinity).
+-spec on_handler_exit(term(), map()) -> {stop, term(), map()}.
+on_handler_exit(Reason, State) ->
+    {stop, exit_reason(Reason), State}.
 
--spec open_child(pid(), binary(), module(), term()) -> ok | {error, term()}.
-open_child(Pid, ChildId, Module, Args) when is_pid(Pid), is_binary(ChildId), is_atom(Module) ->
-    gen_server:call(Pid, {open_child, ChildId, Module, Args}, infinity).
-
--spec close_child(pid(), binary()) -> ok | {error, term()}.
-close_child(Pid, ChildId) when is_pid(Pid), is_binary(ChildId) ->
-    gen_server:call(Pid, {close_child, ChildId}, infinity).
-
--spec close(pid()) -> ok | {error, term()}.
-close(Pid) when is_pid(Pid) ->
-    gen_server:call(Pid, close, infinity).
+-spec terminate(map()) -> ok.
+terminate(State) ->
+    cancel_renew(State),
+    stop_tree(State),
+    unregister_name(State),
+    stop_manager(State),
+    ok.
 
 %% Closing an already closed stream appends nothing.
 -spec close_stream(sql_stream_store:store(), binary()) -> ok | {error, term()}.
@@ -117,22 +187,6 @@ close_stream(Store, Id) when is_binary(Id) ->
         {error, _} = Error ->
             Error
     end.
-
--spec fold(pid()) -> term().
-fold(Pid) when is_pid(Pid) ->
-    gen_server:call(Pid, fold, infinity).
-
--spec version(pid()) -> integer().
-version(Pid) when is_pid(Pid) ->
-    gen_server:call(Pid, version, infinity).
-
--spec directory(pid()) -> map().
-directory(Pid) when is_pid(Pid) ->
-    gen_server:call(Pid, directory, infinity).
-
--spec which_children(pid()) -> [{term(), pid() | undefined, worker, [module()]}].
-which_children(Pid) when is_pid(Pid) ->
-    gen_server:call(Pid, which_children, infinity).
 
 %% Challenger. During the lease this is `{error, wrong_expected_version}`
 %% and it does not append. After the lease, with the name free, it
@@ -163,69 +217,36 @@ claim(Store, Id, Opts) when is_binary(Id), is_map(Opts) ->
             end
     end.
 
-init(Opts) ->
-    case prepare(Opts) of
-        {ok, State} ->
-            {ok, State, {continue, release}};
-        {stop, Reason} ->
-            {stop, Reason}
+-spec child_spec(term(), map()) -> map().
+child_spec(Id, Opts) ->
+    Modules = case callback_shell(maps:get(module, Opts, undefined)) of
+        {ok, Shell} ->
+            [Shell];
+        {error, start_failed} ->
+            [sql_stream_store_actors]
+    end,
+    #{
+        id => Id,
+        start => {sql_stream_store_actors, start_supervised, [Opts]},
+        restart => transient,
+        shutdown => 5000,
+        type => worker,
+        modules => Modules
+    }.
+
+-spec callback_shell(term()) -> {ok, module()} | {error, start_failed}.
+callback_shell(Module) ->
+    case load_module(Module) of
+        {ok, Mod} ->
+            case unique_shells(Mod) of
+                [Shell] ->
+                    {ok, Shell};
+                _ ->
+                    {error, start_failed}
+            end;
+        {error, missing_module} ->
+            {error, start_failed}
     end.
-
-handle_continue(release, State) ->
-    Ids = maps:get(release_ids, State, []),
-    State1 = release_all(Ids, State),
-    {noreply, schedule_renew(State1#{release_ids => []})}.
-
-release_all([], State) ->
-    State;
-release_all([Id | Rest], State) ->
-    release_all(Rest, release_one(State, Id)).
-
-handle_call(sync, _From, State) ->
-    {reply, ok, State};
-handle_call({command, Command}, _From, State) ->
-    handle_command(Command, State);
-handle_call({open_child, ChildId, Module, Args}, _From, State) ->
-    handle_open(ChildId, Module, Args, State);
-handle_call({close_child, ChildId}, _From, State) ->
-    handle_close_child(ChildId, State);
-handle_call(close, _From, State) ->
-    handle_close(State);
-handle_call(fold, _From, State) ->
-    {reply, maps:get(domain, State), State};
-handle_call(version, _From, State) ->
-    {reply, maps:get(expected, State), State};
-handle_call(directory, _From, State) ->
-    {reply, maps:get(directory, State), State};
-handle_call(which_children, _From, State) ->
-    {reply, tree_children(State), State};
-handle_call(_Request, _From, State) ->
-    {reply, {error, bad_request}, State}.
-
-handle_cast(_Msg, State) ->
-    {noreply, State}.
-
-handle_info(renew, State) ->
-    case append_type(State, <<"renewed">>) of
-        {ok, State1} ->
-            {noreply, schedule_renew(State1)};
-        {error, wrong_expected_version} ->
-            lost(State),
-            {stop, normal, State};
-        {error, _Reason} ->
-            {noreply, schedule_renew(State)}
-    end;
-handle_info(_Info, State) ->
-    {noreply, State}.
-
-terminate(_Reason, State) ->
-    cancel_renew(State),
-    stop_tree(State),
-    unregister_name(State),
-    ok.
-
-code_change(_Old, State, _Extra) ->
-    {ok, State}.
 
 prepare(Opts) ->
     State = normalize(Opts),
@@ -235,7 +256,18 @@ prepare(Opts) ->
         ok ->
             case load_module(maps:get(module, State)) of
                 {ok, Module} ->
-                    prepare_tail(State#{module => Module});
+                    case callback_shell(Module) of
+                        {ok, Behaviour} ->
+                            Kind = kind_of(Behaviour),
+                            prepare_tail(State#{
+                                module => Module,
+                                behaviour => Behaviour,
+                                kind => Kind,
+                                drop => user_drop(Kind)
+                            });
+                        {error, start_failed} ->
+                            {stop, {start_failed, #{kind => <<"start_failed">>}}}
+                    end;
                 {error, missing_module} ->
                     {stop, {start_failed, #{kind => <<"start_failed">>}}}
             end
@@ -248,6 +280,7 @@ normalize(Opts) ->
         id => maps:get(id, Opts),
         module => maps:get(module, Opts),
         args => maps:get(args, Opts, #{}),
+        handlers => maps:get(handlers, Opts, []),
         register => maps:get(register, Opts, global),
         lease_ms => maps:get(lease_ms, Opts, ?LEASE_MS),
         renew_ms => maps:get(renew_ms, Opts, ?RENEW_MS),
@@ -256,12 +289,12 @@ normalize(Opts) ->
         observed_at => maps:get(observed_at, Opts, undefined),
         kind => edge,
         expected => ?EXPECTED_VERSION_NO_STREAM,
-        domain => undefined,
-        directory => #{},
         tree => undefined,
         registered => false,
         renew_timer => undefined,
-        release_ids => []
+        release_ids => [],
+        manager => undefined,
+        drop => lease_types()
     }.
 
 prepare_tail(State) ->
@@ -278,9 +311,9 @@ prepare_tail(State) ->
                     {stop, closed}
             end;
         {ok, not_found} ->
-            boot_fresh(State#{expected => ?EXPECTED_VERSION_NO_STREAM}, false);
+            boot_fresh(State#{expected => ?EXPECTED_VERSION_NO_STREAM});
         {ok, empty} ->
-            boot_fresh(State#{expected => ?EXPECTED_VERSION_EMPTY_STREAM}, false);
+            boot_fresh(State#{expected => ?EXPECTED_VERSION_EMPTY_STREAM});
         {ok, {version_only, Version}} ->
             boot_events(State#{expected => Version});
         {ok, {message, #stream_message{stream_version = Version}}} ->
@@ -293,9 +326,9 @@ prepare_tail(State) ->
 %% not set `reopen`. The tail was read first. The forward read is the
 %% continuation, not a recovery of a closed stream.
 continue_closed(State, {ok, {message, #stream_message{stream_version = Version}}}) ->
-    case init_domain(State) of
-        {error, init_failed} ->
-            {stop, init_failed};
+    case install_handlers(State) of
+        {stop, _} = Stop ->
+            Stop;
         {ok, State1} ->
             case fold_existing(State1#{expected => Version}, true) of
                 {ok, State2} ->
@@ -305,18 +338,18 @@ continue_closed(State, {ok, {message, #stream_message{stream_version = Version}}
             end
     end.
 
-boot_fresh(State, HasEvents) ->
-    case init_domain(State) of
-        {error, init_failed} ->
-            {stop, init_failed};
+boot_fresh(State) ->
+    case install_handlers(State) of
+        {stop, _} = Stop ->
+            Stop;
         {ok, State1} ->
-            finish(State1#{directory => #{}, release_ids => [], has_events => HasEvents})
+            finish(State1#{release_ids => []})
     end.
 
 boot_events(State) ->
-    case init_domain(State) of
-        {error, init_failed} ->
-            {stop, init_failed};
+    case install_handlers(State) of
+        {stop, _} = Stop ->
+            Stop;
         {ok, State1} ->
             case fold_existing(State1, false) of
                 {ok, State2} ->
@@ -326,31 +359,131 @@ boot_events(State) ->
             end
     end.
 
-init_domain(State) ->
-    Module = maps:get(module, State),
-    Args = maps:get(args, State),
-    Kind = kind_of(Module),
-    case call_init(Module, Args) of
-        {ok, Domain} ->
-            {ok, State#{kind => Kind, domain => Domain}};
-        {error, init_failed} ->
-            {error, init_failed}
+%% Manager before the claim append. Seed before notify. `init/1` is
+%% the seed. It is not written. A restart calls `init/1` again.
+install_handlers(State) ->
+    case seed_all(State) of
+        {stop, _} = Stop ->
+            Stop;
+        {ok, Seeds} ->
+            case gen_event:start_link() of
+                {ok, Manager} ->
+                    add_all(State#{manager => Manager}, Seeds);
+                {error, Reason} ->
+                    {stop, Reason}
+            end
     end.
 
-call_init(Module, Args) ->
+seed_all(State) ->
+    Module = maps:get(module, State),
+    case call_init(Module, maps:get(args, State), maps:get(behaviour, State)) of
+        {error, init_failed} ->
+            {stop, init_failed};
+        {ok, Seed} ->
+            case seed_extras(maps:get(handlers, State), []) of
+                {ok, Extras} ->
+                    {ok, [{behaviour, Module, Seed} | Extras]};
+                {stop, _} = Stop ->
+                    Stop
+            end
+    end.
+
+seed_extras([], Acc) ->
+    {ok, lists:reverse(Acc)};
+seed_extras([Spec | Rest], Acc) ->
+    case handler_spec(Spec) of
+        error ->
+            {stop, {start_failed, #{kind => <<"start_failed">>}}};
+        {ok, {Module, Args}} ->
+            case load_module(Module) of
+                {error, missing_module} ->
+                    {stop, {start_failed, #{kind => <<"start_failed">>}}};
+                {ok, Module} ->
+                    case call_init(Module, Args, extra) of
+                        {error, init_failed} ->
+                            {stop, init_failed};
+                        {ok, Seed} ->
+                            seed_extras(Rest, [{extra, Module, Seed} | Acc])
+                    end
+            end
+    end;
+seed_extras(_NotAList, _Acc) ->
+    {stop, {start_failed, #{kind => <<"start_failed">>}}}.
+
+handler_spec(Module) when is_atom(Module) ->
+    {ok, {Module, #{}}};
+handler_spec({Module, Args}) when is_atom(Module) ->
+    {ok, {Module, Args}};
+handler_spec(_) ->
+    error.
+
+%% `sql_stream_store_actors_gen_statem` seeds `{StateName, Data}`.
+%% The other two seed the `{ok, Domain}` term. Missing `init/1`
+%% seeds the args. Do not call `kind/0`.
+call_init(Module, Args, Behaviour) ->
     case exported(Module, init, 1) of
         false ->
             {ok, Args};
         true ->
             try Module:init(Args) of
-                {ok, Domain} ->
+                {ok, StateName, Data} when Behaviour =:= sql_stream_store_actors_gen_statem ->
+                    {ok, {StateName, Data}};
+                {ok, Domain} when Behaviour =/= sql_stream_store_actors_gen_statem ->
                     {ok, Domain};
                 {error, _} ->
+                    {error, init_failed};
+                _ ->
                     {error, init_failed}
             catch
                 _:_ ->
                     {error, init_failed}
             end
+    end.
+
+add_all(State, Seeds) ->
+    case add_seeds(maps:get(manager, State), maps:get(drop, State), Seeds, 0) of
+        ok ->
+            maybe_install_directory(State);
+        {error, _} ->
+            {stop, init_failed}
+    end.
+
+%% After the manager starts, before the directory fold. Edges do not
+%% call it. The behaviour does not add the handler twice.
+maybe_install_directory(#{kind := supervisor, manager := Manager} = State) ->
+    case sql_stream_store_actors_supervisor:install_directory(Manager) of
+        ok ->
+            {ok, State};
+        _ ->
+            {stop, init_failed}
+    end;
+maybe_install_directory(State) ->
+    {ok, State}.
+
+add_seeds(_Manager, _Drop, [], _N) ->
+    ok;
+add_seeds(Manager, Drop, [{behaviour, Module, Seed} | Rest], N) ->
+    case add_one(Manager, Module, Seed, Drop, behaviour) of
+        ok ->
+            add_seeds(Manager, Drop, Rest, N);
+        Error ->
+            Error
+    end;
+add_seeds(Manager, Drop, [{extra, Module, Seed} | Rest], N) ->
+    case add_one(Manager, Module, Seed, Drop, {extra, N}) of
+        ok ->
+            add_seeds(Manager, Drop, Rest, N + 1);
+        Error ->
+            Error
+    end.
+
+add_one(Manager, Module, Seed, Drop, Id) ->
+    Args = #{module => Module, state => Seed, drop => Drop},
+    case gen_event:add_sup_handler(Manager, {sql_stream_store_actors_handler, Id}, Args) of
+        ok ->
+            ok;
+        _ ->
+            {error, init_failed}
     end.
 
 fold_existing(State, Reopen) ->
@@ -368,16 +501,11 @@ fold_edge(State) ->
         {error, shredded} ->
             {stop, shredded};
         {ok, Messages, _Tip} ->
-            case sql_stream_store_actors_fold:apply_state(maps:get(module, State), Messages, maps:get(domain, State)) of
-                {ok, Domain} ->
-                    {ok, State#{domain => Domain, directory => #{}, release_ids => []}};
-                {error, {fold_failed, Ref}} ->
-                    case write_poison(State, maps:get(id, State), <<"fold_failed">>, Ref) of
-                        {ok, _} ->
-                            {stop, {fold_failed, Ref}};
-                        Other ->
-                            {stop, {poison_failed, Other}}
-                    end
+            case replay(State, Messages, check) of
+                {ok, State1} ->
+                    {ok, State1#{release_ids => []}};
+                {stop, _} = Stop ->
+                    Stop
             end;
         {error, Reason} ->
             {stop, Reason}
@@ -388,7 +516,9 @@ fold_supervisor(State, _Reopen) ->
         {error, Reason} ->
             {stop, Reason};
         {ok, Messages, Tip, HadRow} ->
-            case sql_stream_store_actors_fold:directory(Messages) of
+            %% The handler is the applier. Do not store a shell map.
+            %% Do not apply the version-0 domain batch here.
+            case apply_directory(State, Messages) of
                 {error, {fold_failed, Ref}} ->
                     case write_poison(State, maps:get(id, State), <<"fold_failed">>, Ref) of
                         {ok, _} ->
@@ -396,10 +526,11 @@ fold_supervisor(State, _Reopen) ->
                         Other ->
                             {stop, {poison_failed, Other}}
                     end;
+                {error, Reason} ->
+                    {stop, Reason};
                 {ok, Directory} ->
-                    State1 = State#{directory => Directory},
-                    ok = write_bound(State1, HadRow, Directory, Tip),
-                    case fold_own_state(State1) of
+                    ok = write_bound(State, HadRow, Directory, Tip),
+                    case fold_own_state(State) of
                         {ok, State2} ->
                             Release = quarantined_ids(Directory),
                             {ok, State2#{release_ids => Release}};
@@ -446,9 +577,12 @@ lies([#stream_message{stream_version = Version} | _], CursorVersion) when Versio
 lies(_, _) ->
     false.
 
+%% Domain read is a separate forward read from version 0. Skip it
+%% when `handle_event/2` is missing and there are no extra handlers,
+%% so actors_pure does not do the version-0 read. Extras are replayed
+%% on this read, so they still need it.
 fold_own_state(State) ->
-    Module = maps:get(module, State),
-    case exported(Module, fold, 2) of
+    case domain_read(State) of
         false ->
             {ok, State};
         true ->
@@ -458,17 +592,80 @@ fold_own_state(State) ->
                 {error, shredded} ->
                     {stop, shredded};
                 {ok, Messages, _Tip} ->
-                    case sql_stream_store_actors_fold:apply_state(Module, Messages, maps:get(domain, State)) of
-                        {ok, Domain} ->
-                            {ok, State#{domain => Domain}};
-                        {error, {fold_failed, Ref}} ->
-                            write_poison(State, maps:get(id, State), <<"fold_failed">>, Ref),
-                            {stop, {fold_failed, Ref}}
-                    end;
+                    replay(State, Messages, ignore);
                 {error, Reason} ->
                     {stop, Reason}
             end
     end.
+
+domain_read(State) ->
+    exported(maps:get(module, State), handle_event, 2) orelse extra_handlers(State).
+
+extra_handlers(#{handlers := List}) when is_list(List), List =/= [] ->
+    true;
+extra_handlers(_) ->
+    false.
+
+%% Boot replay writes poison once. `check` is the edge path: a failed
+%% poison write is `poison_failed`. `ignore` is the supervisor domain
+%% path: the poison result is not the stop reason.
+replay(State, [], _Poison) ->
+    {ok, State};
+replay(State, Messages, Poison) ->
+    case notify(State, Messages) of
+        ok ->
+            {ok, State};
+        {fold_failed, Ref} ->
+            stop_poison(State, Ref, Poison);
+        {handler_exit, Reason} ->
+            {stop, Reason}
+    end.
+
+stop_poison(State, Ref, check) ->
+    case write_poison(State, maps:get(id, State), <<"fold_failed">>, Ref) of
+        {ok, _} ->
+            {stop, {fold_failed, Ref}};
+        Other ->
+            {stop, {poison_failed, Other}}
+    end;
+stop_poison(State, Ref, ignore) ->
+    _ = write_poison(State, maps:get(id, State), <<"fold_failed">>, Ref),
+    {stop, {fold_failed, Ref}}.
+
+%% `sync_notify` returns `ok` even if a handler crashes. The EXIT is
+%% already in this mailbox. Drain it before the shell replies.
+notify(#{manager := Manager}, Messages) when is_pid(Manager) ->
+    ok = gen_event:sync_notify(Manager, Messages),
+    case drain_exits() of
+        [] ->
+            ok;
+        Reasons ->
+            case first_fold_failed(Reasons) of
+                {ok, Ref} ->
+                    {fold_failed, Ref};
+                none ->
+                    {handler_exit, hd(Reasons)}
+            end
+    end.
+
+drain_exits() ->
+    receive
+        {gen_event_EXIT, _Handler, Reason} ->
+            [Reason | drain_exits()]
+    after 0 ->
+        []
+    end.
+
+first_fold_failed([{fold_failed, Ref} | _]) when is_map(Ref) ->
+    {ok, Ref};
+first_fold_failed([{'EXIT', {fold_failed, Ref}} | _]) when is_map(Ref) ->
+    {ok, Ref};
+first_fold_failed([{'EXIT', {{fold_failed, Ref}, _Stack}} | _]) when is_map(Ref) ->
+    {ok, Ref};
+first_fold_failed([_ | Rest]) ->
+    first_fold_failed(Rest);
+first_fold_failed([]) ->
+    none.
 
 write_bound(State, HadRow, Directory, Tip) ->
     Cursor = maps:get(cursor, State),
@@ -555,6 +752,8 @@ take_claim(State) ->
             append_type(State, <<"taken_over">>)
     end.
 
+%% Lease append. Not notified. User handlers drop these types. The
+%% next boot replays them.
 append_type(State, Type) ->
     Store = maps:get(store, State),
     Id = maps:get(id, State),
@@ -571,7 +770,7 @@ start_open(State) ->
     case sql_stream_store_actors_tree:start_link() of
         {ok, Tree} ->
             State1 = State#{tree => Tree},
-            Open = open_in_order(maps:get(directory, State1)),
+            Open = open_in_order(directory(State1)),
             {ok, lists:foldl(fun({Id, Child}, Acc) -> start_open_one(Acc, Id, Child) end, State1, Open)};
         {error, Reason} ->
             {stop, Reason}
@@ -601,6 +800,11 @@ start_open_child(State, Id, Child) ->
             quarantine_failed(State, Id, Kind, Ref)
     end.
 
+release_all([], State) ->
+    State;
+release_all([Id | Rest], State) ->
+    release_all(Rest, release_one(State, Id)).
+
 release_one(State, Id) ->
     case child_tail(State, Id) of
         closed ->
@@ -612,7 +816,7 @@ release_one(State, Id) ->
     end.
 
 release_start(State, Id) ->
-    Child = maps:get(Id, maps:get(directory, State), #{}),
+    Child = maps:get(Id, directory(State), #{}),
     case outcome(start_child(State, Id, Child, false)) of
         {ok, _Pid} ->
             note_released(State, Id);
@@ -709,36 +913,27 @@ quarantine_failed(State, Id, Kind, Ref) ->
         _ ->
             write_poison(State, Id, Kind, Ref)
     end,
-    case maps:get(status, maps:get(Id, maps:get(directory, State), #{}), open) of
+    case maps:get(status, maps:get(Id, directory(State), #{}), open) of
         quarantined ->
             State;
         _ ->
-            append_directory(State, <<"child_quarantined">>, Id, fun(Directory) ->
-                Child = maps:get(Id, Directory, #{}),
-                Directory#{Id => Child#{status => quarantined}}
-            end)
+            append_directory(State, <<"child_quarantined">>, Id)
     end.
 
 note_released(State, Id) ->
-    case maps:get(status, maps:get(Id, maps:get(directory, State), #{}), open) of
+    case maps:get(status, maps:get(Id, directory(State), #{}), open) of
         quarantined ->
-            append_directory(State, <<"child_released">>, Id, fun(Directory) ->
-                Child = maps:get(Id, Directory, #{}),
-                Directory#{Id => Child#{status => open}}
-            end);
+            append_directory(State, <<"child_released">>, Id);
         _ ->
             State
     end.
 
 note_child_closed(State, Id) ->
-    case maps:get(status, maps:get(Id, maps:get(directory, State), #{}), open) of
+    case maps:get(status, maps:get(Id, directory(State), #{}), open) of
         closed ->
             State;
         _ ->
-            append_directory(State, <<"child_closed">>, Id, fun(Directory) ->
-                Child = maps:get(Id, Directory, #{}),
-                Directory#{Id => Child#{status => closed}}
-            end)
+            append_directory(State, <<"child_closed">>, Id)
     end.
 
 write_poison(State, ChildId, Kind, Ref) ->
@@ -776,14 +971,25 @@ put_field(Map, _Key, undefined) ->
 put_field(Map, Key, Value) ->
     Map#{Key => Value}.
 
-append_directory(State, Type, ChildId, Fun) ->
-    case append_directory_at(refresh_expected(State), Type, ChildId, Fun) of
+%% Directory append. Same type and body as before. Not notified to
+%% user handlers. After the append commits, re-read that message and
+%% apply it through the directory handler. The fold is the rule. Do
+%% not set status in a shell map. An append error does not stop. A
+%% failed apply after a commit does: callers, including `release/1`,
+%% return a map, so this is an exit. A failed child start does not
+%% come through here.
+append_directory(State, Type, ChildId) ->
+    case append_directory_at(refresh_expected(State), Type, ChildId) of
         {ok, State1} ->
             State1;
+        {stop, Reason} ->
+            exit(Reason);
         {error, wrong_expected_version} ->
-            case append_directory_at(refresh_expected(State), Type, ChildId, Fun) of
+            case append_directory_at(refresh_expected(State), Type, ChildId) of
                 {ok, State1} ->
                     State1;
+                {stop, Reason} ->
+                    exit(Reason);
                 _ ->
                     lost(State),
                     State
@@ -792,7 +998,7 @@ append_directory(State, Type, ChildId, Fun) ->
             State
     end.
 
-append_directory_at(State, Type, ChildId, Fun) ->
+append_directory_at(State, Type, ChildId) ->
     case sql_stream_store_actors_io:append(
         maps:get(store, State),
         maps:get(id, State),
@@ -801,8 +1007,7 @@ append_directory_at(State, Type, ChildId, Fun) ->
         #{<<"id_original">> => ChildId}
     ) of
         {ok, #append_result{current_version = Version}} ->
-            Directory = Fun(maps:get(directory, State)),
-            {ok, State#{expected => Version, directory => Directory}};
+            applied_version(State, Version);
         {error, _} ->
             case sql_stream_store_actors_io:append_any(
                 maps:get(store, State),
@@ -811,11 +1016,64 @@ append_directory_at(State, Type, ChildId, Fun) ->
                 #{<<"id_original">> => ChildId}
             ) of
                 {ok, #append_result{current_version = Version}} ->
-                    Directory = Fun(maps:get(directory, State)),
-                    {ok, State#{expected => Version, directory => Directory}};
+                    applied_version(State, Version);
                 {error, _} = Error ->
                     Error
             end
+    end.
+
+%% Re-read the committed message. `open_message_id`, version, and
+%% position come from that message. Do not notify. Do not include
+%% lease types or user types in this batch.
+apply_committed(State, Version) when is_integer(Version) ->
+    case read_committed(State, Version) of
+        {ok, Message} ->
+            apply_directory(State, [Message]);
+        {error, _} = Error ->
+            Error
+    end.
+
+read_committed(State, Version) ->
+    case sql_stream_store_actors_io:read_forwards(
+        maps:get(store, State), maps:get(id, State), Version
+    ) of
+        {ok, Messages, _} ->
+            case [M || #stream_message{stream_version = V} = M <- Messages, V =:= Version] of
+                [Message] ->
+                    {ok, Message};
+                _ ->
+                    {error, notify_failed}
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+applied_version(State, Version) ->
+    case apply_committed(State, Version) of
+        {ok, _Directory} ->
+            {ok, State#{expected => Version}};
+        {error, {fold_failed, Ref}} ->
+            {stop, {fold_failed, Ref}};
+        {error, Reason} ->
+            {stop, Reason}
+    end.
+
+%% Explicit apply. Notify is a no-op on the directory handler, so the
+%% version-0 domain batch does not move it.
+apply_directory(#{manager := Manager}, Messages) when is_pid(Manager), is_list(Messages) ->
+    Id = sql_stream_store_actors_directory:handler_id(),
+    try gen_event:call(Manager, Id, {apply, Messages}, infinity) of
+        {ok, Directory} when is_map(Directory) ->
+            {ok, Directory};
+        {error, {fold_failed, Ref}} when is_map(Ref) ->
+            {error, {fold_failed, Ref}};
+        {error, Reason} ->
+            {error, Reason};
+        Other ->
+            {error, Other}
+    catch
+        _:Reason ->
+            {error, Reason}
     end.
 
 %% The stream version is the fence. Re-read it before a directory append
@@ -832,74 +1090,48 @@ refresh_expected(#{store := Store, id := Id} = State) ->
 refresh_expected(State) ->
     State.
 
-handle_command(Command, State) ->
-    Module = maps:get(module, State),
-    case exported(Module, handle_command, 2) of
-        false ->
-            {reply, {error, bad_command}, State};
-        true ->
-            try Module:handle_command(Command, maps:get(domain, State)) of
-                {reply, Reply, []} ->
-                    {reply, Reply, State};
-                {reply, Reply, Events} when is_list(Events) ->
-                    case append_states(State, Events) of
-                        {ok, State1} ->
-                            {reply, Reply, State1};
-                        {error, wrong_expected_version} ->
-                            lost(State),
-                            {stop, normal, {error, wrong_expected_version}, State};
-                        {error, Reason} ->
-                            {reply, {error, Reason}, State}
-                    end
-            catch
-                _:_ ->
-                    {stop, command_failed, {error, command_failed}, State}
-            end
-    end.
-
-append_states(State, Events) ->
-    Typed = [{<<"state">>, Body} || Body <- Events],
-    case sql_stream_store_actors_io:append_many(
-        maps:get(store, State),
-        maps:get(id, State),
-        maps:get(expected, State),
-        Typed
-    ) of
+%% Callback type, not `<<"state">>`. Empty already returned. Reserved
+%% already returned. Notify only after the append commits. A raise
+%% does not write poison here.
+append_user(State, Events) ->
+    Store = maps:get(store, State),
+    Id = maps:get(id, State),
+    case sql_stream_store_actors_io:append_many(Store, Id, maps:get(expected, State), Events) of
         {ok, #append_result{current_version = Version}} ->
-            case sql_stream_store_actors_fold:apply_state(
-                maps:get(module, State),
-                state_messages(maps:get(id, State), Events, Version),
-                maps:get(domain, State)
-            ) of
-                {ok, Domain} ->
-                    {ok, State#{expected => Version, domain => Domain}};
-                {error, {fold_failed, _}} ->
-                    %% The append committed. Do not apply a partial fold.
-                    {error, fold_failed}
+            State1 = State#{expected => Version},
+            case notify_committed(State1, length(Events), Version) of
+                ok ->
+                    {ok, State1};
+                {fold_failed, Ref} ->
+                    {stop, {fold_failed, Ref}, State1};
+                {handler_exit, Reason} ->
+                    {stop, Reason, State1};
+                {error, Reason} ->
+                    {stop, Reason, State1}
             end;
+        {error, wrong_expected_version} ->
+            lost(State),
+            {stop, normal, {error, wrong_expected_version}, State};
         {error, _} = Error ->
             Error
     end.
 
-%% Apply only the events this command appended. Versions are the tail
-%% of the new stream version. The fold does not re-read.
-state_messages(Id, Events, Version) ->
-    Count = length(Events),
+%% Re-read so the wrapper has the real message id and position.
+notify_committed(State, Count, Version) ->
     First = Version - Count + 1,
-    {Messages, _} = lists:foldl(fun(Body, {Acc, V}) ->
-        Message = #stream_message{
-            stream_id = Id,
-            message_id = sql_stream_store_actors_io:message_id(),
-            stream_version = V,
-            position = V,
-            created_utc = 0,
-            type = <<"state">>,
-            json_data = sql_stream_store_actors_io:encode(Body),
-            json_metadata = <<"{}">>
-        },
-        {[Message | Acc], V + 1}
-    end, {[], First}, Events),
-    lists:reverse(Messages).
+    case sql_stream_store_actors_io:read_forwards(maps:get(store, State), maps:get(id, State), First) of
+        {ok, Messages, _} ->
+            Batch = [Message || #stream_message{stream_version = V} = Message <- Messages,
+                                V >= First, V =< Version],
+            case length(Batch) of
+                Count ->
+                    notify(State, Batch);
+                _ ->
+                    {error, notify_failed}
+            end;
+        {error, _} = Error ->
+            Error
+    end.
 
 handle_open(ChildId, Module, Args, State) ->
     case maps:get(kind, State) of
@@ -920,7 +1152,7 @@ handle_open(ChildId, Module, Args, State) ->
     end.
 
 already_open(State, ChildId) ->
-    case maps:get(ChildId, maps:get(directory, State), undefined) of
+    case maps:get(ChildId, directory(State), undefined) of
         #{status := open} ->
             true;
         #{status := quarantined} ->
@@ -947,32 +1179,35 @@ do_open(State, ChildId, Module, Args) ->
             {stop, normal, {error, wrong_expected_version}, State};
         {error, Reason} ->
             {reply, {error, Reason}, State};
-        {ok, #append_result{current_version = Version, current_position = Position} = Result} ->
+        {ok, #append_result{current_version = Version} = Result} ->
             State1 = State#{expected => Version},
             ok = insert_cursor_once(State1, Result),
-            Child = #{
-                status => open,
-                open_version => Version,
-                open_position => Position,
-                open_message_id => undefined,
-                module => Module,
-                args => Args
-            },
-            Directory = maps:get(directory, State1),
-            State2 = ensure_tree(State1#{directory => Directory#{ChildId => Child}}),
-            _ = continue_closed_stream(maps:get(store, State2), ChildId),
-            case outcome(start_child(State2, ChildId, Child#{module => Module}, false)) of
-                {ok, _Pid} ->
-                    {reply, ok, State2};
-                {running, _Pid} ->
-                    {reply, ok, State2};
-                closed ->
-                    {reply, {error, closed}, note_child_closed(State2, ChildId)};
-                shredded ->
-                    {reply, {error, shredded}, note_child_closed(State2, ChildId)};
-                {failed, Kind, Ref} ->
-                    {reply, {error, Kind}, quarantine_failed(State2, ChildId, Kind, Ref)}
+            case apply_committed(State1, Version) of
+                {ok, _Directory} ->
+                    open_started(State1, ChildId, Module, Args);
+                {error, {fold_failed, Ref}} ->
+                    {stop, {fold_failed, Ref}, State1};
+                {error, Reason} ->
+                    {stop, Reason, State1}
             end
+    end.
+
+%% The fold recorded the child, including `open_message_id`.
+open_started(State, ChildId, Module, Args) ->
+    Child = maps:get(ChildId, directory(State), #{module => Module, args => Args}),
+    State1 = ensure_tree(State),
+    _ = continue_closed_stream(maps:get(store, State1), ChildId),
+    case outcome(start_child(State1, ChildId, Child, false)) of
+        {ok, _Pid} ->
+            {reply, ok, State1};
+        {running, _Pid} ->
+            {reply, ok, State1};
+        closed ->
+            {reply, {error, closed}, note_child_closed(State1, ChildId)};
+        shredded ->
+            {reply, {error, shredded}, note_child_closed(State1, ChildId)};
+        {failed, Kind, Ref} ->
+            {reply, {error, Kind}, quarantine_failed(State1, ChildId, Kind, Ref)}
     end.
 
 insert_cursor_once(State, #append_result{current_version = Version, current_position = Position}) ->
@@ -1017,14 +1252,11 @@ close_one(State, ChildId) ->
     case append_child_closed_event(State, ChildId) of
         {ok, Expected} ->
             stop_otp_child(State, ChildId),
-            case maps:get(status, maps:get(ChildId, maps:get(directory, State), #{}), open) of
+            case maps:get(status, maps:get(ChildId, directory(State), #{}), open) of
                 closed ->
                     {ok, State};
                 _ ->
-                    case append_directory(State#{expected => Expected}, <<"child_closed">>, ChildId, fun(Directory) ->
-                        Child = maps:get(ChildId, Directory, #{}),
-                        Directory#{ChildId => Child#{status => closed}}
-                    end) of
+                    case append_directory(State#{expected => Expected}, <<"child_closed">>, ChildId) of
                         #{expected := _} = State1 ->
                             {ok, State1};
                         _ ->
@@ -1069,7 +1301,7 @@ append_child_closed_event(State, ChildId) ->
 
 %% An explicit open of a closed stream appends `claimed` so the tail is
 %% no longer `closed`, then starts. Recovery does not do this. The
-%% child's fold still includes the old state.
+%% child's fold still includes the old events.
 continue_closed_stream(Store, ChildId) ->
     case sql_stream_store_actors_io:tail(Store, ChildId) of
         {ok, {message, #stream_message{type = <<"closed">>, stream_version = Version}}} ->
@@ -1110,7 +1342,7 @@ handle_close(State) ->
     end.
 
 close_children(State) ->
-    Ids = [Id || {Id, #{status := Status}} <- maps:to_list(maps:get(directory, State)), Status =/= closed],
+    Ids = [Id || {Id, #{status := Status}} <- maps:to_list(directory(State)), Status =/= closed],
     lists:foldl(fun(Id, Acc) ->
         case close_one(Acc, Id) of
             {ok, Acc1} ->
@@ -1229,16 +1461,6 @@ child_tail(State, Id) ->
             open
     end.
 
-child_spec(Id, Opts) ->
-    #{
-        id => Id,
-        start => {?MODULE, start_supervised, [Opts]},
-        restart => transient,
-        shutdown => 5000,
-        type => worker,
-        modules => [?MODULE]
-    }.
-
 open_in_order(Directory) ->
     Open = [{Id, Child} || {Id, #{status := open} = Child} <- maps:to_list(Directory)],
     lists:sort(fun({_, A}, {_, B}) ->
@@ -1248,18 +1470,49 @@ open_in_order(Directory) ->
 quarantined_ids(Directory) ->
     [Id || {Id, #{status := quarantined}} <- maps:to_list(Directory)].
 
-kind_of(Module) ->
-    case exported(Module, kind, 0) of
-        true ->
-            case Module:kind() of
-                supervisor ->
-                    supervisor;
-                _ ->
-                    edge
-            end;
-        false ->
-            edge
-    end.
+stop_manager(#{manager := Manager}) when is_pid(Manager) ->
+    try unlink(Manager) catch _:_ -> ok end,
+    try gen_event:stop(Manager) catch _:_ -> ok end,
+    ok;
+stop_manager(_) ->
+    ok.
+
+exit_reason({fold_failed, Ref}) when is_map(Ref) ->
+    {fold_failed, Ref};
+exit_reason({'EXIT', {fold_failed, Ref}}) when is_map(Ref) ->
+    {fold_failed, Ref};
+exit_reason({'EXIT', {{fold_failed, Ref}, _Stack}}) when is_map(Ref) ->
+    {fold_failed, Ref};
+exit_reason(Reason) ->
+    Reason.
+
+kind_of(sql_stream_store_actors_supervisor) ->
+    supervisor;
+kind_of(_) ->
+    edge.
+
+unique_shells(Module) ->
+    lists:usort([Name || Name <- behaviour_names(Module), is_shell(Name)]).
+
+behaviour_names(Module) ->
+    Attrs = Module:module_info(attributes),
+    lists:flatten([attr(behaviour, Attrs), attr(behavior, Attrs)]).
+
+attr(Name, [{Name, Values} | _]) when is_list(Values) ->
+    Values;
+attr(Name, [_ | Rest]) ->
+    attr(Name, Rest);
+attr(_, []) ->
+    [].
+
+is_shell(sql_stream_store_actors_gen_server) ->
+    true;
+is_shell(sql_stream_store_actors_gen_statem) ->
+    true;
+is_shell(sql_stream_store_actors_supervisor) ->
+    true;
+is_shell(_) ->
+    false.
 
 load_module(Mod) when is_atom(Mod) ->
     case code:ensure_loaded(Mod) of
@@ -1282,6 +1535,22 @@ load_module(_) ->
 exported(Module, Fun, Arity) ->
     code:ensure_loaded(Module),
     erlang:function_exported(Module, Fun, Arity).
+
+lease_types() ->
+    [<<"claimed">>, <<"taken_over">>, <<"renewed">>, <<"closed">>].
+
+directory_types() ->
+    [<<"child_opened">>, <<"child_closed">>, <<"child_quarantined">>, <<"child_released">>].
+
+user_drop(supervisor) ->
+    lease_types() ++ directory_types();
+user_drop(_) ->
+    lease_types().
+
+reserved(supervisor, Type) ->
+    lists:member(Type, lease_types()) orelse lists:member(Type, directory_types());
+reserved(_, Type) ->
+    lists:member(Type, lease_types()).
 
 claim_body() ->
     #{<<"node">> => atom_to_binary(node(), utf8)}.

@@ -13,6 +13,7 @@
 
 -export([
     directory/1,
+    directory/2,
     oldest_bound/1,
     apply_state/3,
     ref/2
@@ -48,6 +49,7 @@ ref(#stream_message{} = Message, Kind) when is_binary(Kind) ->
         kind => Kind
     }.
 
+-spec directory([#stream_message{}], map()) -> {ok, map()} | {error, {fold_failed, map()}}.
 directory([], Directory) ->
     {ok, Directory};
 directory([Message | Rest], Directory) ->
