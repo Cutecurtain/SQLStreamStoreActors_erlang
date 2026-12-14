@@ -1,15 +1,14 @@
 %%%-------------------------------------------------------------------
-%% @doc Supervisor with no domain fold. Directory reads are the only
+%% @doc Supervisor with no domain handler. Directory reads are the only
 %% forward reads of its stream.
 %% @end
 %%%-------------------------------------------------------------------
 
 -module(actors_pure).
 
--export([kind/0, init/1]).
+-behaviour(sql_stream_store_actors_supervisor).
 
-kind() ->
-    supervisor.
+-export([init/1]).
 
 init(_Args) ->
     {ok, []}.

@@ -197,8 +197,8 @@ prefix_ids_are_two_streams(Config) ->
     ok = sql_stream_store_actors:command(B, {add, 2}),
     1 = sql_stream_store_actors:command(A, get),
     2 = sql_stream_store_actors:command(B, get),
-    [<<"pre">>] = [M#stream_message.stream_id || M <- actors_ct:messages(Store, <<"pre">>), M#stream_message.type =:= <<"state">>],
-    [<<"prefix">>] = [M#stream_message.stream_id || M <- actors_ct:messages(Store, <<"prefix">>), M#stream_message.type =:= <<"state">>].
+    [<<"pre">>] = [M#stream_message.stream_id || M <- actors_ct:messages(Store, <<"pre">>), M#stream_message.type =:= <<"n">>],
+    [<<"prefix">>] = [M#stream_message.stream_id || M <- actors_ct:messages(Store, <<"prefix">>), M#stream_message.type =:= <<"n">>].
 
 close_and_reopen_same_stream(Config) ->
     World = world(Config),
@@ -211,7 +211,7 @@ close_and_reopen_same_stream(Config) ->
     1 = sql_stream_store_actors:command(<<"again">>, get),
     ok = sql_stream_store_actors:command(<<"again">>, {add, 1}),
     2 = sql_stream_store_actors:command(<<"again">>, get),
-    State = [M || #stream_message{type = <<"state">>} = M <- actors_ct:messages(Store, <<"again">>)],
+    State = [M || #stream_message{type = <<"n">>} = M <- actors_ct:messages(Store, <<"again">>)],
     2 = length(State),
     <<"again">> = (hd(State))#stream_message.stream_id.
 
@@ -225,7 +225,7 @@ supervisor_stream_has_directory_not_child_state(Config) ->
     Types = actors_ct:types(Store, <<"dir">>),
     true = lists:member(<<"child_opened">>, Types),
     true = lists:member(<<"child_closed">>, Types),
-    false = lists:member(<<"state">>, Types).
+    false = lists:member(<<"n">>, Types).
 
 edge_stream_has_state_not_child_opened(Config) ->
     World = world(Config),
@@ -233,7 +233,7 @@ edge_stream_has_state_not_child_opened(Config) ->
     {ok, Edge} = actors_ct:start(World, <<"leaf-only">>, actors_edge),
     ok = sql_stream_store_actors:command(Edge, {add, 1}),
     Types = actors_ct:types(Store, <<"leaf-only">>),
-    true = lists:member(<<"state">>, Types),
+    true = lists:member(<<"n">>, Types),
     false = lists:member(<<"child_opened">>, Types).
 
 supervisor_state_on_own_stream(Config) ->
@@ -243,7 +243,7 @@ supervisor_state_on_own_stream(Config) ->
     ok = sql_stream_store_actors:command(Sup, {add, 7}),
     ok = sql_stream_store_actors:open_child(Sup, <<"kid">>, actors_edge, #{}),
     Types = actors_ct:types(Store, <<"stateful">>),
-    true = lists:member(<<"state">>, Types),
+    true = lists:member(<<"n">>, Types),
     true = lists:member(<<"child_opened">>, Types),
     7 = sql_stream_store_actors:command(Sup, get),
     [] = actors_ct:messages(Store, <<"stateful-state">>).
@@ -338,12 +338,12 @@ restart_folds_without_new_state(Config) ->
     Id = <<"fold-me">>,
     {ok, Pid} = actors_ct:start(World, Id, actors_edge),
     ok = sql_stream_store_actors:command(Pid, {add, 3}),
-    1 = actors_ct:count_type(Store, Id, <<"state">>),
+    1 = actors_ct:count_type(Store, Id, <<"n">>),
     actors_ct:kill(Pid),
     actors_ct:wait_name(Id),
     {ok, Pid2} = actors_ct:start(World, Id, actors_edge),
     3 = sql_stream_store_actors:command(Pid2, get),
-    1 = actors_ct:count_type(Store, Id, <<"state">>).
+    1 = actors_ct:count_type(Store, Id, <<"n">>).
 
 command_lost_if_killed_before_append(Config) ->
     World = world(Config),
@@ -360,7 +360,7 @@ command_lost_if_killed_before_append(Config) ->
     actors_ct:wait_name(Id),
     {ok, Pid2} = actors_ct:start(World, Id, actors_edge),
     0 = sql_stream_store_actors:command(Pid2, get),
-    0 = actors_ct:count_type(Store, Id, <<"state">>).
+    0 = actors_ct:count_type(Store, Id, <<"n">>).
 
 two_appends_one_wins_loser_unregisters(Config) ->
     World = world(Config),
@@ -371,7 +371,7 @@ two_appends_one_wins_loser_unregisters(Config) ->
     {error, wrong_expected_version} = sql_stream_store_actors:command(A, {add, 1}),
     true = actors_ct:wait_dead(A),
     undefined = global:whereis_name(Id),
-    0 = actors_ct:count_type(Store, Id, <<"state">>).
+    0 = actors_ct:count_type(Store, Id, <<"n">>).
 
 open_then_kill_before_child_starts(Config) ->
     World = world(Config),
@@ -398,12 +398,19 @@ closed_on_child_before_child_closed(Config) ->
     ok = sql_stream_store_actors:command(<<"c">>, {add, 1}),
     ChildVersion = sql_stream_store_actors:version(global:whereis_name(<<"c">>)),
     ok = append(Store, <<"c">>, ChildVersion, <<"closed">>, #{}),
+    %% The add already re-read its committed fact to notify. The restart
+    %% must not fold the closed child.
+    Before = length(actors_trace:calls(Store)),
     actors_ct:kill(Sup),
     actors_ct:wait_name(<<"half-close">>),
     {ok, _} = actors_ct:start(World, <<"half-close">>, actors_supervisor),
     undefined = global:whereis_name(<<"c">>),
     true = lists:member(<<"child_closed">>, actors_ct:types(Store, <<"half-close">>)),
-    Forwards = actor_forwards(Store, <<"c">>),
+    Recovery = lists:nthtail(Before, actors_trace:calls(Store)),
+    Forwards = [
+        Call || {read_stream_forwards, <<"c">>, _, Count, _} = Call <- Recovery,
+        Count =/= 1000
+    ],
     [] = Forwards.
 
 stop_before_closed_comes_back(Config) ->

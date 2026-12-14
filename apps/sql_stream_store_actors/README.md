@@ -1,6 +1,6 @@
 # sql_stream_store_actors
 
-Actor processes, the fold, and the cursor state machine. This application does not open a database and does not name a dialect.
+Actor processes and the cursor state machine. This application does not open a database and does not name a dialect.
 
 A Postgres, MySQL, SQL Server, or SQLite package gives you the cursor adapter. This application does not. The in-memory cursor is `sql_stream_store_actors_cursor_memory`, in this application. There is no in-memory package and no HAL package.
 
@@ -18,7 +18,7 @@ That pulls `sql_stream_store_common` 1.0.0. It does not pull a driver, a store a
 
 ## Usage
 
-The store and the cursor come from a dialect package. This application only sees the two handles. See the dialect README for `connect`. The cursor contract is [docs/cursor.md](../../docs/cursor.md).
+The store and the cursor come from a dialect package. This application only sees the two handles. See the dialect README for `connect`. The event contract is [docs/events.md](../../docs/events.md). The cursor contract is [docs/cursor.md](../../docs/cursor.md). It does not change the cursor.
 
 ```erlang
 {ok, Pid} = sql_stream_store_actors:start_link(#{
@@ -33,36 +33,40 @@ ok = sql_stream_store_actors:command(Pid, {add, 1}),
 
 `id` is a binary of at most 841 bytes. It is utf8. It does not start with `$` or `error:`. The error stream id is `<<"error:", Id/binary>>`, so that id is at most 847 characters. The column allows 1000. SQL Server indexes `IdOriginal` and `IdInternal`, and that key cannot exceed 1700 bytes. `NVARCHAR` is two bytes a character. Filling the column does not fit the index. The default registration is `global`, and the name is that same id. `none` and `{local, Name}` use the id as the stream id and do not register it globally.
 
-`module` is your callback. `kind/0` is optional. `supervisor` makes a directory. Anything else, including a missing `kind/0`, is an edge. `init/1` is optional. It receives the args from `start_link` or from `open_child`. It returns `{ok, Domain}` or `{error, Reason}`. Those args are not the state. Restart folds the stream and does not pass the old domain in.
+`module` is your callback. The user module has `-behaviour(sql_stream_store_actors_gen_server)`, `-behaviour(sql_stream_store_actors_gen_statem)`, or `-behaviour(sql_stream_store_actors_supervisor)`. One of those three. Two, or none, is `start_failed`. It is not an edge. `kind/0` is gone.
 
-`fold/2` receives one decoded `state` body and the domain so far. It returns the next domain. A raise is `fold_failed`. The poison event goes on `<<"error:", Id/binary>>`. It does not contain the event that failed. Directory events are not folded as state.
+`init/1` is optional for `sql_stream_store_actors_gen_server` and `sql_stream_store_actors_supervisor`. It is the seed. It is not written. It receives the args from `start_link` or from `open_child`. Missing `init/1` seeds the args. A restart calls `init/1` again, then notifies. It does not pass the old domain in. The init arguments are not the state.
 
-`handle_command/2` returns `{reply, Reply, Events}`. `Events` is a list of maps. Each map is one `state` event. An empty list writes nothing. `get` in the module below does not append. `{add, 1}` does.
+Decide returns facts. `handle_event({Type, Body}, State) -> State` applies them. `Type` is a binary the callback chose. `Body` is the decoded JSON term. This is the only writer of that handler's state. The library does not write type `<<"state">>`. A caller may choose that name. The library must not.
+
+`handle_call(Request, From, State) -> {reply, Reply, [{Type, Body}]} | {stop, Reason, Reply, [{Type, Body}]}`. Optional. Missing is `{error, bad_command}`. The callback does not reply and does not return a new state. An empty list writes nothing. On `sql_stream_store_actors_gen_statem`, decide is the state function or `handle_event/4`. `handle_event/2` still applies the facts.
+
+`get` emits nothing. `{add, D}` emits `{<<"n">>, #{<<"n">> => N + D}}`. `handle_event/2` applies `{_, #{<<"n">> := N}}` to `N`.
 
 ```erlang
 -module(counter).
--export([init/1, fold/2, handle_command/2]).
+-behaviour(sql_stream_store_actors_gen_server).
+-export([init/1, handle_event/2, handle_call/3]).
 
 init(_Args) ->
     {ok, 0}.
 
-fold(#{<<"n">> := N}, _Domain) ->
+handle_event({_, #{<<"n">> := N}}, _State) ->
     N.
 
-handle_command(get, N) ->
+handle_call(get, _From, N) ->
     {reply, N, []};
-handle_command({add, D}, N) when is_integer(D) ->
-    {reply, ok, [#{<<"n">> => N + D}]}.
+handle_call({add, D}, _From, N) when is_integer(D) ->
+    {reply, ok, [{<<"n">>, #{<<"n">> => N + D}}]}.
 ```
+
+A supervisor uses `-behaviour(sql_stream_store_actors_supervisor)`. It does not export `kind/0`. `open_child` and `close_child` stay API calls. Directory types stay `child_opened`, `child_closed`, `child_quarantined`, `child_released`. A pure supervisor implements neither `handle_call/3` nor `handle_event/2`.
 
 A supervisor opens children. The child id is that child's stream id. The module and args are written on the parent stream. A restart of the parent reads that stream and starts the children that are still open. It does not remember them in the process.
 
 ```erlang
 -module(root).
--export([kind/0]).
-
-kind() ->
-    supervisor.
+-behaviour(sql_stream_store_actors_supervisor).
 ```
 
 ```erlang

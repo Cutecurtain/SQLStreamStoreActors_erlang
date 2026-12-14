@@ -1,19 +1,18 @@
 -module(identity_supervisor).
 
--export([kind/0, init/1, fold/2, handle_command/2]).
+-behaviour(sql_stream_store_actors_supervisor).
 
-kind() ->
-    supervisor.
+-export([init/1, handle_event/2, handle_call/3]).
 
 init(_) ->
     {ok, 0}.
 
-fold(#{<<"n">> := N}, _State) ->
+handle_event({_, #{<<"n">> := N}}, _) ->
     N;
-fold(_Body, State) ->
+handle_event({_, _}, State) ->
     State.
 
-handle_command(get, N) ->
+handle_call(get, _From, N) ->
     {reply, N, []};
-handle_command({add, D}, N) when is_integer(D) ->
-    {reply, ok, [#{<<"n">> => N + D}]}.
+handle_call({add, D}, _From, N) when is_integer(D) ->
+    {reply, ok, [{<<"n">>, #{<<"n">> => N + D}}]}.

@@ -5,29 +5,28 @@
 
 -module(actors_edge).
 
--export([kind/0, init/1, fold/2, handle_command/2]).
+-behaviour(sql_stream_store_actors_gen_server).
 
-kind() ->
-    edge.
+-export([init/1, handle_event/2, handle_call/3]).
 
 init(Args) when is_map(Args) ->
     {ok, maps:get(<<"n">>, Args, 0)};
 init(_) ->
     {ok, 0}.
 
-fold(#{<<"poison">> := true}, _State) ->
+handle_event({_, #{<<"poison">> := true}}, _) ->
     error(poison);
-fold(#{<<"n">> := N}, _State) ->
+handle_event({_, #{<<"n">> := N}}, _) ->
     N;
-fold(_Body, State) ->
+handle_event({_, _}, State) ->
     State.
 
-handle_command(get, N) ->
+handle_call(get, _From, N) ->
     {reply, N, []};
-handle_command({add, D}, N) when is_integer(D) ->
-    {reply, ok, [#{<<"n">> => N + D}]};
-handle_command(block, N) ->
+handle_call({add, D}, _From, N) when is_integer(D) ->
+    {reply, ok, [{<<"n">>, #{<<"n">> => N + D}}]};
+handle_call(block, _From, N) ->
     receive
         continue ->
-            {reply, N, [#{<<"n">> => N}]}
+            {reply, N, [{<<"n">>, #{<<"n">> => N}}]}
     end.

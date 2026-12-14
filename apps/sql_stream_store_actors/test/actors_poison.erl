@@ -1,24 +1,23 @@
 %%%-------------------------------------------------------------------
-%% @doc Fold raises on a poison marker. Init succeeds.
+%% @doc handle_event raises on a poison body. Init succeeds.
 %% @end
 %%%-------------------------------------------------------------------
 
 -module(actors_poison).
 
--export([kind/0, init/1, fold/2, handle_command/2]).
+-behaviour(sql_stream_store_actors_gen_server).
 
-kind() ->
-    edge.
+-export([init/1, handle_event/2, handle_call/3]).
 
 init(_Args) ->
     {ok, 0}.
 
-fold(#{<<"poison">> := true}, _State) ->
+handle_event({_, #{<<"poison">> := true}}, _) ->
     error(poison_fold);
-fold(#{<<"n">> := N}, _State) ->
+handle_event({_, #{<<"n">> := N}}, _) ->
     N;
-fold(_Body, State) ->
+handle_event({_, _}, State) ->
     State.
 
-handle_command(get, N) ->
+handle_call(get, _From, N) ->
     {reply, N, []}.

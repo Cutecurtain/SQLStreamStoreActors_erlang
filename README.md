@@ -8,7 +8,7 @@ Depend on the store you already use and the matching actors package. The others 
 
 | Application | What it is |
 | --- | --- |
-| [sql_stream_store_actors](apps/sql_stream_store_actors/README.md) | Actor processes, fold, and the cursor state machine. Every dialect package depends on this. |
+| [sql_stream_store_actors](apps/sql_stream_store_actors/README.md) | Actor processes and the cursor state machine. Every dialect package depends on this. |
 | [sql_stream_store_actors_postgres](apps/sql_stream_store_actors_postgres/README.md) | Postgres cursor adapter |
 | [sql_stream_store_actors_mysql](apps/sql_stream_store_actors_mysql/README.md) | MySQL cursor adapter |
 | [sql_stream_store_actors_mssql](apps/sql_stream_store_actors_mssql/README.md) | SQL Server cursor adapter |
@@ -16,13 +16,13 @@ Depend on the store you already use and the matching actors package. The others 
 
 There is no `sql_stream_store_actors_in_memory` and no `sql_stream_store_actors_hal`. The in-memory cursor is an ETS table in the common application. HAL and HTTP use the dialect behind the store, or the memory cursor. The common application's `hal` profile is not the default test profile and is not part of `script/ci`. It runs the actor cases through the HTTP client of a HAL listener on the in-memory store.
 
-The cursor contract is [docs/cursor.md](docs/cursor.md).
+The cursor contract is [docs/cursor.md](docs/cursor.md). The event contract is [docs/events.md](docs/events.md). It does not change the cursor.
 
 # Usage
 
 Start the store you already use. Create its schema. Start the matching cursor adapter against the same database and call `ensure_schema` once. Pass both handles in. After that, keep calling `sql_stream_store:*`. Actors do not call `ensure_schema`. They do not start `odbc`. They do not choose a dialect.
 
-The stream id is the identity. Restart reads that stream and folds it. The init arguments are not the state. The mailbox is not persisted.
+The stream id is the identity. Restart reads that stream. The init arguments are not the state. The mailbox is not persisted.
 
 Postgres is the shape. The other dialects use the connect fun from that store's README. The callback is in [sql_stream_store_actors](apps/sql_stream_store_actors/README.md).
 
@@ -80,7 +80,7 @@ ok = sql_stream_store_crypto:ensure_schema(Store).
 
 # Example
 
-[examples/chat](examples/chat/README.md) is a lobby. The server command picks the dialect and whether the store is wrapped. A client joins with a name, reads the history, and sees who is typing. `crash` kills the room actor. The next start folds that stream. The messages are there. Typing is not. It was never written.
+[examples/chat](examples/chat/README.md) is a lobby. The server command picks the dialect and whether the store is wrapped. A client joins with a name, reads the history, and sees who is typing. `crash` kills the room actor. The next start calls `init/1`, then `handle_event/2`. The messages are there. Typing is not. It was never written.
 
 # Building
 
