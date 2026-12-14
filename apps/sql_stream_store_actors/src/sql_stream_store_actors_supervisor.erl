@@ -48,6 +48,9 @@
 -callback handle_cast(term(), term()) -> {noreply, [{binary(), term()}]}.
 -callback handle_info(term(), term()) -> {noreply, [{binary(), term()}]}.
 -callback terminate(term(), term()) -> term().
+%% Live handler state only. Not written. A restart still replays
+%% through `handle_event/2`. Missing leaves the live state unchanged.
+-callback code_change(term(), term(), term()) -> {ok, term()} | {error, term()}.
 
 -optional_callbacks([
     init/1,
@@ -55,7 +58,8 @@
     handle_call/3,
     handle_cast/2,
     handle_info/2,
-    terminate/2
+    terminate/2,
+    code_change/3
 ]).
 
 -spec start(map()) -> {ok, pid()} | ignore | {error, term()}.
@@ -141,8 +145,15 @@ terminate(Reason, State) ->
     user_terminate(Reason, State),
     sql_stream_store_actors_runtime:terminate(State).
 
-code_change(_Old, State, _Extra) ->
-    {ok, State}.
+%% The shell map is not the domain. Upgrade every user handler.
+%% The directory handler is not a user callback.
+code_change(OldVsn, State, Extra) ->
+    case sql_stream_store_actors_runtime:code_change(State, OldVsn, Extra) of
+        ok ->
+            {ok, State};
+        {error, Reason} ->
+            {error, Reason}
+    end.
 
 %% In this process. The callback does not reply and does not return a
 %% new domain. `From` may be copied into a fact.

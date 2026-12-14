@@ -32,6 +32,8 @@
     other_tail_types_are_not_closed/1,
     shredded_tail_does_not_start/1,
     restart_folds_without_new_state/1,
+    code_change_updates_live_state_not_the_stream/1,
+    code_change_updates_statem_name/1,
     command_lost_if_killed_before_append/1,
     two_appends_one_wins_loser_unregisters/1,
     open_then_kill_before_child_starts/1,
@@ -82,6 +84,8 @@ all() ->
         other_tail_types_are_not_closed,
         shredded_tail_does_not_start,
         restart_folds_without_new_state,
+        code_change_updates_live_state_not_the_stream,
+        code_change_updates_statem_name,
         command_lost_if_killed_before_append,
         two_appends_one_wins_loser_unregisters,
         open_then_kill_before_child_starts,
@@ -331,6 +335,30 @@ shredded_tail_does_not_start(Config) ->
     {error, shredded} = actors_ct:start(World, <<"shred">>, actors_edge),
     Forwards = actor_forwards(Store, <<"shred">>),
     [] = Forwards.
+
+code_change_updates_live_state_not_the_stream(Config) ->
+    World = world(Config),
+    Id = <<"upgrade">>,
+    {ok, Pid} = actors_ct:start(World, Id, actors_edge),
+    ok = sql_stream_store_actors:command(Pid, {add, 2}),
+    ok = sys:suspend(Pid),
+    ok = sys:change_code(Pid, sql_stream_store_actors_gen_server, v1, test_upgrade),
+    ok = sys:resume(Pid),
+    {upgraded, 2} = sql_stream_store_actors:fold(Pid),
+    actors_ct:kill(Pid),
+    actors_ct:wait_name(Id),
+    {ok, Pid2} = actors_ct:start(World, Id, actors_edge),
+    2 = sql_stream_store_actors:command(Pid2, get).
+
+code_change_updates_statem_name(Config) ->
+    World = world(Config),
+    {ok, Pid} = actors_ct:start(World, <<"statem-up">>, actors_statem),
+    ok = sql_stream_store_actors:command(Pid, {add, 4}),
+    {idle, 4} = sql_stream_store_actors:fold(Pid),
+    ok = sys:suspend(Pid),
+    ok = sys:change_code(Pid, sql_stream_store_actors_gen_statem, v1, test_upgrade),
+    ok = sys:resume(Pid),
+    {moved, {upgraded, 4}} = sql_stream_store_actors:fold(Pid).
 
 restart_folds_without_new_state(Config) ->
     World = world(Config),

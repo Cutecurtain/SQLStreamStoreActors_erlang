@@ -41,6 +41,8 @@ Decide returns facts. `handle_event({Type, Body}, State) -> State` applies them.
 
 `handle_call(Request, From, State) -> {reply, Reply, [{Type, Body}]} | {stop, Reason, Reply, [{Type, Body}]}`. Optional. Missing is `{error, bad_command}`. The callback does not reply and does not return a new state. An empty list writes nothing. On `sql_stream_store_actors_gen_statem`, decide is the state function or `handle_event/4`. `handle_event/2` still applies the facts.
 
+`code_change/3` is optional on the gen_server and supervisor behaviours. `code_change/4` is optional on the gen_statem behaviour. It updates the live handler state and is not written. A restart still replays through `handle_event/2`. Missing leaves the live state unchanged. The directory handler is not a user callback.
+
 `get` emits nothing. `{add, D}` emits `{<<"n">>, #{<<"n">> => N + D}}`. `handle_event/2` applies `{_, #{<<"n">> := N}}` to `N`.
 
 ```erlang

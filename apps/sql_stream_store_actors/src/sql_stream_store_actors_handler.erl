@@ -41,6 +41,14 @@ handle_event(Message, Handler) ->
 
 handle_call(state, #{state := State} = Handler) ->
     {ok, State, Handler};
+handle_call({code_change, OldVsn, Extra}, Handler) ->
+    case change(OldVsn, Handler, Extra) of
+        {ok, Handler1} ->
+            {ok, ok, Handler1};
+        {error, Reason} ->
+            %% Leave this handler. The shell returns the error.
+            {ok, {error, Reason}, Handler}
+    end;
 handle_call(_Request, Handler) ->
     {ok, {error, bad_request}, Handler}.
 
@@ -50,8 +58,9 @@ handle_info(_Info, Handler) ->
 terminate(_Arg, _Handler) ->
     ok.
 
-code_change(_Old, Handler, _Extra) ->
-    {ok, Handler}.
+%% Direct upgrade of this wrapper. Same user callback as the shell path.
+code_change(OldVsn, Handler, Extra) ->
+    change(OldVsn, Handler, Extra).
 
 apply_message(#stream_message{type = Type} = Message, #{drop := Drop} = Handler) ->
     case lists:member(Type, Drop) of
@@ -79,6 +88,88 @@ deliver(#stream_message{type = Type, json_data = Json} = Message, #{module := Mo
                     exit({fold_failed, sql_stream_store_actors_fold:ref(Message, <<"fold_failed">>)})
             end
     end.
+
+%% `gen_statem` is `/4` and returns `{ok, Name, Data}`. The other
+%% behaviours are `/3`. A module with neither leaves its seed.
+change(OldVsn, #{module := Module, state := State} = Handler, Extra) ->
+    case change_user(Module, OldVsn, State, Extra) of
+        {ok, State1} ->
+            {ok, Handler#{state => State1}};
+        skip ->
+            {ok, Handler};
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+change_user(Module, OldVsn, {Name, Data} = State, Extra) ->
+    case statem_callback(Module) of
+        true ->
+            change_statem(Module, OldVsn, Name, Data, Extra);
+        false ->
+            change_server(Module, OldVsn, State, Extra)
+    end;
+change_user(Module, OldVsn, State, Extra) ->
+    change_server(Module, OldVsn, State, Extra).
+
+change_statem(Module, OldVsn, Name, Data, Extra) ->
+    case exported(Module, code_change, 4) of
+        false ->
+            skip;
+        true ->
+            try Module:code_change(OldVsn, Name, Data, Extra) of
+                {ok, Name1, Data1} ->
+                    {ok, {Name1, Data1}};
+                {error, Reason} ->
+                    {error, Reason};
+                _Other ->
+                    {error, bad_return}
+            catch
+                _:Reason ->
+                    {error, Reason}
+            end
+    end.
+
+change_server(Module, OldVsn, State, Extra) ->
+    case exported(Module, code_change, 3) of
+        false ->
+            skip;
+        true ->
+            try Module:code_change(OldVsn, State, Extra) of
+                {ok, State1} ->
+                    {ok, State1};
+                {error, Reason} ->
+                    {error, Reason};
+                _Other ->
+                    {error, bad_return}
+            catch
+                _:Reason ->
+                    {error, Reason}
+            end
+    end.
+
+statem_callback(Module) ->
+    case code:ensure_loaded(Module) of
+        {module, Module} ->
+            lists:member(
+                sql_stream_store_actors_gen_statem,
+                behaviour_names(Module:module_info(attributes))
+            );
+        {error, _} ->
+            false
+    end.
+
+behaviour_names(Attrs) ->
+    lists:flatten([
+        attr(behaviour, Attrs),
+        attr(behavior, Attrs)
+    ]).
+
+attr(Name, [{Name, Values} | _]) when is_list(Values) ->
+    Values;
+attr(Name, [_ | Rest]) ->
+    attr(Name, Rest);
+attr(_, []) ->
+    [].
 
 exported(Module, Fun, Arity) ->
     code:ensure_loaded(Module),

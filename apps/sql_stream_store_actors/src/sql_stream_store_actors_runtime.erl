@@ -70,7 +70,8 @@
     close_stream/2,
     claim/3,
     child_spec/2,
-    callback_shell/1
+    callback_shell/1,
+    code_change/3
 ]).
 
 -define(LEASE_MS, 60000).
@@ -233,6 +234,42 @@ child_spec(Id, Opts) ->
         type => worker,
         modules => Modules
     }.
+
+%% Live user handlers only. Not written. The directory handler is not
+%% a user callback. A missing `code_change` leaves that handler. A
+%% failure does not roll back handlers already changed.
+-spec code_change(map(), term(), term()) -> ok | {error, term()}.
+code_change(#{manager := Manager}, OldVsn, Extra) when is_pid(Manager) ->
+    Ids = user_handler_ids(gen_event:which_handlers(Manager)),
+    change_handlers(Manager, Ids, OldVsn, Extra);
+code_change(_State, _OldVsn, _Extra) ->
+    ok.
+
+user_handler_ids(Ids) ->
+    User = [Id || Id <- Ids, user_handler(Id)],
+    case lists:member(?BEHAVIOUR_HANDLER, User) of
+        true ->
+            [?BEHAVIOUR_HANDLER | User -- [?BEHAVIOUR_HANDLER]];
+        false ->
+            User
+    end.
+
+user_handler({sql_stream_store_actors_handler, _}) ->
+    true;
+user_handler(_) ->
+    false.
+
+change_handlers(_Manager, [], _OldVsn, _Extra) ->
+    ok;
+change_handlers(Manager, [Id | Rest], OldVsn, Extra) ->
+    case gen_event:call(Manager, Id, {code_change, OldVsn, Extra}, infinity) of
+        ok ->
+            change_handlers(Manager, Rest, OldVsn, Extra);
+        {error, Reason} ->
+            {error, Reason};
+        Other ->
+            {error, Other}
+    end.
 
 -spec callback_shell(term()) -> {ok, module()} | {error, start_failed}.
 callback_shell(Module) ->

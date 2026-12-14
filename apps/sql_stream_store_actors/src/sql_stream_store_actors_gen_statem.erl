@@ -32,13 +32,18 @@
 -callback init(term()) -> {ok, term(), term()} | {error, term()}.
 
 -callback terminate(term(), term(), term()) -> term().
+%% Live `{StateName, Data}` only. Not written. A restart still
+%% replays through `handle_event/2`. The shell reads the name back.
+%% Missing leaves the live state unchanged.
+-callback code_change(term(), term(), term(), term()) ->
+    {ok, term(), term()} | {error, term()}.
 
 %% Decide, `handle_event_function` only. Optional so a
 %% `state_functions` user is not forced to export it. State function
 %% names are not callbacks.
 -callback handle_event(term(), term(), term(), term()) -> term().
 
--optional_callbacks([init/1, terminate/3, handle_event/4]).
+-optional_callbacks([init/1, terminate/3, handle_event/4, code_change/4]).
 
 %% No name. No link. The dispatcher links after `{ok, Pid}`.
 -spec start(map()) -> {ok, pid()} | ignore | {error, term()}.
@@ -122,9 +127,18 @@ terminate(Reason, Name, State) ->
     end,
     sql_stream_store_actors_runtime:terminate(State).
 
--spec code_change(term(), term(), term(), term()) -> {ok, term(), term()}.
-code_change(_Old, Name, State, _Extra) ->
-    {ok, Name, State}.
+%% The shell map is not the domain. Upgrade every user handler, then
+%% read the name back. That is the gen_statem state name.
+-spec code_change(term(), term(), map(), term()) ->
+    {ok, term(), map()} | {error, term()}.
+code_change(OldVsn, _Name, State, Extra) ->
+    case sql_stream_store_actors_runtime:code_change(State, OldVsn, Extra) of
+        ok ->
+            Name1 = state_name(sql_stream_store_actors_runtime:handler_state(State)),
+            {ok, Name1, State};
+        {error, Reason} ->
+            {error, Reason}
+    end.
 
 reply(From, Reply, State) ->
     {keep_state, State, [{reply, From, Reply}]}.

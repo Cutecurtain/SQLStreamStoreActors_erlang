@@ -7,7 +7,7 @@
 
 -behaviour(sql_stream_store_actors_gen_server).
 
--export([init/1, handle_event/2, handle_call/3]).
+-export([init/1, handle_event/2, handle_call/3, code_change/3]).
 
 init(Args) when is_map(Args) ->
     {ok, maps:get(<<"n">>, Args, 0)};
@@ -30,3 +30,9 @@ handle_call(block, _From, N) ->
         continue ->
             {reply, N, [{<<"n">>, #{<<"n">> => N}}]}
     end.
+
+%% Live state only. Not written. A restart still replays `handle_event/2`.
+code_change(_Old, N, test_upgrade) ->
+    {ok, {upgraded, N}};
+code_change(_Old, State, _Extra) ->
+    {ok, State}.
