@@ -3,7 +3,7 @@
 %%
 %% A terminal is put in raw mode so the first keystroke can say
 %% "is typing" before enter. Ctrl-C or Ctrl-D quits. If the server
-%% process is gone, this waits and joins again. The history is the fold.
+%% process is gone, this waits and joins again. The history is the handler.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -369,6 +369,6 @@ reason(taken) -> "name taken";
 reason(bad_name) -> "bad name";
 reason(bad_text) -> "bad message";
 reason(not_joined) -> "not joined";
-reason(restarting) -> "room is folding";
+reason(restarting) -> "room is restarting";
 reason(bad_request) -> "bad request";
 reason(Reason) -> io_lib:format("~p", [Reason]).

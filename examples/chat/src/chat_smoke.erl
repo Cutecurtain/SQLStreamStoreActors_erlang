@@ -1,13 +1,16 @@
 %%%-------------------------------------------------------------------
 %% @doc Scripted clients. No terminal.
 %%
-%% Says a line, sends typing, kills the room actor, and checks the fold.
+%% Says a line, sends typing, kills the room actor, and checks the history.
 %% Then starts a new hub on the same store. The new process was not given
-%% the history. It reads it from the stream. Typing is not in that fold.
+%% the history. It reads it from the stream. Typing is not in that history.
+%% <<"child_opened">> is on the parent stream. <<"said">> is on the child.
 %% @end
 %%%-------------------------------------------------------------------
 
 -module(chat_smoke).
+
+-include_lib("sql_stream_store_common/include/sql_stream_store.hrl").
 
 -export([run/2]).
 
@@ -54,7 +57,7 @@ check(#{store := Store, cursor := Cursor}) ->
             ({msg, _, <<"typing">>}) -> true;
             (_) -> false
         end, Wire),
-        io:format("folded ~b message(s), stream version ~b~n", [length(History), Version]),
+        io:format("history ~b message(s), stream version ~b~n", [length(History), Version]),
         ok = chat_hub:stop(Hub),
         {ok, Hub2} = chat_hub:start_link(Store, Cursor, #{
             port => 0,
@@ -65,12 +68,33 @@ check(#{store := Store, cursor := Cursor}) ->
             Port2 = chat_hub:port(Hub2),
             {ok, _Alice2, Again, _Present, _Typing} = join_full(Port2, <<"alice">>),
             true = lists:member({msg, <<"alice">>, Text}, Again),
-            io:format("new process folded the same line~n")
+            io:format("new process read the same line~n")
         after
             chat_hub:stop(Hub2)
         end
     after
         ignore_stop(Hub)
+    end,
+    %% Membership only. claimed and renewed are also on these streams.
+    Parent = types(messages(Store, <<"smoke">>)),
+    Child = types(messages(Store, <<"smoke/room">>)),
+    true = lists:member(<<"child_opened">>, Parent),
+    false = lists:member(<<"said">>, Parent),
+    true = lists:member(<<"said">>, Child),
+    false = lists:member(<<"child_opened">>, Child),
+    ok.
+
+types(Messages) ->
+    [Message#stream_message.type || Message <- Messages].
+
+messages(Store, Id) ->
+    case sql_stream_store:read_stream_forwards(Store, Id, 0, 1000, true) of
+        {ok, #read_stream_page{status = stream_not_found}} ->
+            [];
+        {ok, #read_stream_page{messages = Messages, is_end = true}} ->
+            Messages;
+        Other ->
+            error({read, Id, Other})
     end.
 
 ignore_stop(Pid) ->

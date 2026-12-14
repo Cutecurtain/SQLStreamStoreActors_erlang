@@ -89,7 +89,7 @@ smoke(Dialect0, Mode0) ->
     end.
 
 commands(Hub) ->
-    io:format("crash kills the room actor. the next start folds the stream.~n"),
+    io:format("crash kills the room actor. the tree starts that room again. a later start of the supervisor opens the same child from the directory.~n"),
     io:format("Ctrl-C this process and start it again. clients join and get the history.~n"),
     io:format("history, who, quit~n"),
     loop(Hub).
@@ -126,7 +126,7 @@ crash(Hub) ->
     io:format("killing the room actor~n"),
     case chat_hub:crash(Hub) of
         {ok, History, Version} ->
-            io:format("folded ~b message(s). stream version ~b~n", [length(History), Version]),
+            io:format("room has ~b message(s). stream version ~b~n", [length(History), Version]),
             io:format("claims and renewals are in that version. they are not messages.~n"),
             print_messages(History);
         {error, Reason} ->

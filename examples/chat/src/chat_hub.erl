@@ -1,10 +1,10 @@
 %%%-------------------------------------------------------------------
-%% @doc Connected clients, typing, and the room actor.
+%% @doc Connected clients and who is typing.
 %%
-%% The actor is the history. This process is who is here and who is
-%% typing. Killing the actor does not drop the sockets. The next start
-%% folds the stream and tells the clients. Typing is cleared. It was
-%% never written.
+%% This process is who is here and who is typing. The lobby supervisor
+%% owns the room. Killing the room does not drop the sockets. The tree
+%% starts the room again and this process tells the clients. Typing is
+%% cleared. It was never written.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -84,14 +84,15 @@ init(Opts) ->
                 clients => #{},
                 mons => #{},
                 typing => #{},
+                lobby => undefined,
                 room => undefined,
                 accept => undefined
             },
-            case start_room(State0) of
-                {ok, Room} ->
+            case start_lobby(State0) of
+                {ok, State1} ->
                     Hub = self(),
                     Accept = spawn_link(fun() -> chat_conn:accept(Listen, Hub) end),
-                    {ok, State0#{room => Room, accept => Accept}};
+                    {ok, State1#{accept => Accept}};
                 {error, Reason} ->
                     _ = gen_tcp:close(Listen),
                     {stop, Reason}
@@ -110,7 +111,7 @@ handle_call({join, Conn, Name0}, _From, State) ->
 handle_call({say, Conn, Text}, _From, State) ->
     handle_say(Conn, Text, State);
 handle_call(crash, _From, State) ->
-    case restart(State, crash) of
+    case crash_room(State) of
         {ok, State1, History, Version} ->
             {reply, {ok, History, Version}, State1};
         {error, Reason, State1} ->
@@ -132,15 +133,11 @@ handle_cast({leave, Conn}, State) ->
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
-handle_info({'EXIT', Pid, Reason}, #{room := Pid} = State) ->
-    log(State, "room died (~p). folding the stream~n", [Reason]),
-    case restart(State#{room => undefined}, Reason) of
-        {ok, State1, _History, _Version} ->
-            {noreply, State1};
-        {error, Restart, State1} ->
-            log(State1, "fold failed: ~p~n", [Restart]),
-            {noreply, State1}
-    end;
+%% The room is not linked here. A lobby exit must not start another
+%% lobby or another room. Sockets stay. Say returns restarting.
+handle_info({'EXIT', Pid, Reason}, #{lobby := Pid} = State) ->
+    log(State, "lobby exited (~p)~n", [Reason]),
+    {noreply, State#{lobby => undefined, room => undefined}};
 handle_info({'EXIT', Pid, _Reason}, #{accept := Pid} = State) ->
     {noreply, State};
 handle_info({'DOWN', _Ref, process, Pid, _Reason}, State) ->
@@ -150,7 +147,7 @@ handle_info(_Info, State) ->
 
 terminate(_Reason, State) ->
     close_listen(State),
-    _ = kill_room(State),
+    stop_lobby(maps:get(lobby, State, undefined)),
     ok.
 
 code_change(_Old, State, _Extra) ->
@@ -256,101 +253,155 @@ drop(Conn, State) ->
             State2
     end.
 
-restart(State, Why) ->
-    State1 = kill_room(State),
-    case start_room(State1) of
-        {ok, Room} ->
-            History = sql_stream_store_actors:command(Room, history),
-            Version = sql_stream_store_actors:version(Room),
+%% Kill the room, not the lobby. The tree restarts that child. Wait for
+%% the new name. Do not start another room.
+crash_room(#{room := Room, id := Id} = State) when is_pid(Room) ->
+    ChildId = child_id(Id),
+    unregister_child(ChildId, Room),
+    Mon = monitor(process, Room),
+    exit(Room, kill),
+    receive
+        {'DOWN', Mon, process, Room, _} ->
+            ok
+    after 5000 ->
+        demonitor(Mon, [flush]),
+        ok
+    end,
+    %% 100 tries of 50 ms. A claim append outlasts a short name wait.
+    case wait_name(ChildId, Room, 100, 50) of
+        {ok, NewRoom} ->
+            History = sql_stream_store_actors:command(NewRoom, history),
+            Version = sql_stream_store_actors:version(NewRoom),
             true = is_list(History),
-            broadcast({rebuilt, wire(History)}, maps:get(clients, State1), none),
-            State2 = State1#{room => Room, typing => #{}},
-            %% `crash` prints this itself. An unexpected death does not.
-            case Why of
-                crash ->
-                    ok;
-                _ ->
-                    log(State2, "folded ~b message(s) after ~p. stream version ~b~n", [
-                        length(History), Why, Version
-                    ])
-            end,
-            {ok, State2, History, Version};
+            broadcast({rebuilt, wire(History)}, maps:get(clients, State), none),
+            {ok, State#{room => NewRoom, typing => #{}}, History, Version};
         {error, Reason} ->
-            {error, Reason, State1#{room => undefined}}
+            {error, Reason, State#{room => undefined}}
+    end;
+crash_room(State) ->
+    {error, restarting, State}.
+
+%% Child name only, and only if it is still this pid. Never the lobby id.
+%% kill skips the room's terminate, so the name would block the restart.
+unregister_child(ChildId, Room) ->
+    case global:whereis_name(ChildId) of
+        Room ->
+            global:unregister_name(ChildId);
+        _ ->
+            ok
     end.
 
-start_room(State) ->
-    start_room(State, 40).
-
-start_room(_State, 0) ->
-    {error, name_taken};
-start_room(#{store := Store, cursor := Cursor, id := Id} = State, Left) ->
+start_lobby(#{store := Store, cursor := Cursor, id := Id} = State) ->
     case sql_stream_store_actors:start_link(#{
         store => Store,
         cursor => Cursor,
         id => Id,
-        module => chat_room
+        module => chat_lobby
     }) of
-        {ok, Pid} ->
-            {ok, Pid};
-        {already_started, Pid} ->
-            retry_name(Pid, State, Left);
-        {error, {already_started, Pid}} ->
-            retry_name(Pid, State, Left);
+        {ok, Lobby} when is_pid(Lobby) ->
+            with_lobby(State, Lobby);
+        {already_started, Lobby} when is_pid(Lobby) ->
+            with_lobby(State, Lobby);
+        {error, {already_started, Lobby}} when is_pid(Lobby) ->
+            with_lobby(State, Lobby);
+        {error, Reason} ->
+            {error, Reason};
+        Other ->
+            {error, Other}
+    end.
+
+%% init's {stop, Reason} does not run terminate. Stop the lobby here so
+%% its terminate unregisters the name. Do not kill it.
+with_lobby(State, Lobby) ->
+    try room_of(State, Lobby) of
+        {ok, Room} ->
+            {ok, State#{lobby => Lobby, room => Room}};
+        {error, Reason} ->
+            stop_lobby(Lobby),
+            {error, Reason}
+    catch
+        Class:Reason ->
+            stop_lobby(Lobby),
+            {error, {Class, Reason}}
+    end.
+
+room_of(#{id := Id}, Lobby) ->
+    ChildId = child_id(Id),
+    case ensure_child(Lobby, ChildId) of
+        ok ->
+            wait_name(ChildId, undefined, 20, 50);
         {error, Reason} ->
             {error, Reason}
     end.
 
-retry_name(Pid, State, Left) ->
-    case is_process_alive(Pid) of
-        true ->
-            {error, {already_started, Pid}};
-        false ->
-            _ = global:unregister_name(maps:get(id, State)),
-            timer:sleep(50),
-            start_room(State, Left - 1)
-    end.
-
-kill_room(#{room := Pid, id := Id} = State) when is_pid(Pid) ->
-    unlink(Pid),
-    Mon = monitor(process, Pid),
-    exit(Pid, kill),
-    receive
-        {'DOWN', Mon, process, Pid, _} ->
-            ok
-    after 5000 ->
-        ok
-    end,
-    flush_exit(Pid),
-    wait_free(Id, 40),
-    State#{room => undefined};
-kill_room(State) ->
-    State.
-
-flush_exit(Pid) ->
-    receive
-        {'EXIT', Pid, _} ->
-            ok
-    after 0 ->
-        ok
-    end.
-
-wait_free(_Id, 0) ->
-    ok;
-wait_free(Id, Left) ->
-    case global:whereis_name(Id) of
-        undefined ->
+%% A later start already opened this child during supervisor init.
+%% already_open writes nothing, so do not open again.
+ensure_child(Lobby, ChildId) ->
+    case maps:get(ChildId, sql_stream_store_actors:directory(Lobby), #{}) of
+        #{status := open} ->
             ok;
-        Pid ->
-            case is_process_alive(Pid) of
-                false ->
-                    _ = global:unregister_name(Id);
-                true ->
-                    ok
-            end,
-            timer:sleep(25),
-            wait_free(Id, Left - 1)
+        _ ->
+            open_child_once(Lobby, ChildId)
     end.
+
+open_child_once(Lobby, ChildId) ->
+    case sql_stream_store_actors:open_child(Lobby, ChildId, chat_room, #{}) of
+        ok ->
+            ok;
+        {error, already_open} ->
+            ok;
+        {error, Reason} ->
+            {error, Reason};
+        Other ->
+            {error, Other}
+    end.
+
+child_id(Id) ->
+    <<Id/binary, "/room">>.
+
+wait_name(ChildId, NotPid, Left, Ms) when Left > 0 ->
+    case live_other(ChildId, NotPid) of
+        {ok, Pid} ->
+            {ok, Pid};
+        false when Left =:= 1 ->
+            {error, room_down};
+        false ->
+            timer:sleep(Ms),
+            wait_name(ChildId, NotPid, Left - 1, Ms)
+    end;
+wait_name(_ChildId, _NotPid, _Left, _Ms) ->
+    {error, room_down}.
+
+live_other(ChildId, NotPid) ->
+    case global:whereis_name(ChildId) of
+        Pid when is_pid(Pid), Pid =/= NotPid ->
+            case is_process_alive(Pid) of
+                true ->
+                    {ok, Pid};
+                false ->
+                    false
+            end;
+        _ ->
+            false
+    end.
+
+%% Shutdown so runtime terminate unregisters the name. Do not append
+%% <<"closed">>. Do not kill the room first: the tree would restart it.
+stop_lobby(Lobby) when is_pid(Lobby) ->
+    case is_process_alive(Lobby) of
+        false ->
+            ok;
+        true ->
+            try gen_server:stop(Lobby, normal, infinity) of
+                _ ->
+                    ok
+            catch
+                _:_ ->
+                    ok
+            end
+    end;
+stop_lobby(_) ->
+    ok.
 
 read_history(#{room := Room}) when is_pid(Room) ->
     case sql_stream_store_actors:command(Room, history) of
