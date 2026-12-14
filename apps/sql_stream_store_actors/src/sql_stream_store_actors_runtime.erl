@@ -15,10 +15,8 @@
 %% No other work.
 %%
 %% `handle_info({gen_event_EXIT, _, Reason}, State)` stops the shell.
-%% `on_handler_exit/2` is that stop.
-%%
-%% `handle_info(renew, State)` calls `renew/1`. `{ok, State}` and
-%% `{reschedule, State}` stay up. `{lost, State}` is `{stop, normal, State}`.
+%% `on_handler_exit/2` is that stop. The shell does not renew. An idle
+%% owner writes nothing.
 %%
 %% A shell reads handler state with `handler_state/1`, calls the user
 %% callback, then `append_facts/2`. It does not reply success if
@@ -64,7 +62,6 @@
     open_child/4,
     close_child/2,
     close/1,
-    renew/1,
     on_handler_exit/2,
     terminate/1,
     close_stream/2,
@@ -75,7 +72,6 @@
 ]).
 
 -define(LEASE_MS, 60000).
--define(RENEW_MS, 30000).
 -define(BEHAVIOUR_HANDLER, {sql_stream_store_actors_handler, behaviour}).
 
 -spec boot(map()) -> {ok, map()} | {stop, term()}.
@@ -86,7 +82,7 @@ boot(Opts) when is_map(Opts) ->
 release(State) ->
     Ids = maps:get(release_ids, State, []),
     State1 = release_all(Ids, State),
-    schedule_renew(State1#{release_ids => []}).
+    State1#{release_ids => []}.
 
 -spec append_facts(map(), [{binary(), term()}]) ->
     {ok, map()} |
@@ -147,25 +143,12 @@ close_child(State, ChildId) ->
 close(State) ->
     handle_close(State).
 
--spec renew(map()) -> {ok, map()} | {lost, map()} | {reschedule, map()}.
-renew(State) ->
-    case append_type(State, <<"renewed">>) of
-        {ok, State1} ->
-            {ok, schedule_renew(State1)};
-        {error, wrong_expected_version} ->
-            lost(State),
-            {lost, State};
-        {error, _Reason} ->
-            {reschedule, schedule_renew(State)}
-    end.
-
 -spec on_handler_exit(term(), map()) -> {stop, term(), map()}.
 on_handler_exit(Reason, State) ->
     {stop, exit_reason(Reason), State}.
 
 -spec terminate(map()) -> ok.
 terminate(State) ->
-    cancel_renew(State),
     stop_tree(State),
     unregister_name(State),
     stop_manager(State),
@@ -320,7 +303,6 @@ normalize(Opts) ->
         handlers => maps:get(handlers, Opts, []),
         register => maps:get(register, Opts, global),
         lease_ms => maps:get(lease_ms, Opts, ?LEASE_MS),
-        renew_ms => maps:get(renew_ms, Opts, ?RENEW_MS),
         reopen => maps:get(reopen, Opts, false),
         challenge => maps:get(challenge, Opts, false),
         observed_at => maps:get(observed_at, Opts, undefined),
@@ -328,7 +310,6 @@ normalize(Opts) ->
         expected => ?EXPECTED_VERSION_NO_STREAM,
         tree => undefined,
         registered => false,
-        renew_timer => undefined,
         release_ids => [],
         manager => undefined,
         drop => lease_types()
@@ -789,8 +770,9 @@ take_claim(State) ->
             append_type(State, <<"taken_over">>)
     end.
 
-%% Lease append. Not notified. User handlers drop these types. The
-%% next boot replays them.
+%% Ownership append. Not notified. User handlers drop these types.
+%% The next boot replays them and drops them again. An idle owner
+%% does not append.
 append_type(State, Type) ->
     Store = maps:get(store, State),
     Id = maps:get(id, State),
@@ -891,7 +873,6 @@ start_child(State, Id, Child, Reopen) ->
                         args => maps:get(args, Child, #{}),
                         register => global,
                         lease_ms => maps:get(lease_ms, State),
-                        renew_ms => maps:get(renew_ms, State),
                         reopen => Reopen
                     },
                     supervisor:start_child(maps:get(tree, State), child_spec(Id, Opts))
@@ -1432,19 +1413,6 @@ tree_children(#{tree := Tree}) when is_pid(Tree) ->
     end;
 tree_children(_) ->
     [].
-
-schedule_renew(#{renew_ms := Ms} = State) when is_integer(Ms), Ms > 0 ->
-    cancel_renew(State),
-    Ref = erlang:send_after(Ms, self(), renew),
-    State#{renew_timer => Ref};
-schedule_renew(State) ->
-    State.
-
-cancel_renew(#{renew_timer := Ref}) when is_reference(Ref) ->
-    _ = erlang:cancel_timer(Ref),
-    ok;
-cancel_renew(_) ->
-    ok.
 
 register_name(#{register := none}) ->
     ok;

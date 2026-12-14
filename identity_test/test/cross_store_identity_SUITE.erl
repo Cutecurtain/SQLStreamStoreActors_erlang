@@ -79,8 +79,8 @@ compare(Worlds) ->
         end
     end, Rest).
 
-%% Same commands, renew disabled, so a slow store cannot insert an
-%% extra `renewed` that a fast store did not.
+%% Same commands. The owner does not append to stay alive, so a slow
+%% store cannot insert an extra lease fact.
 run_script(#{store := Store, cursor := Cursor}) ->
     {ok, Root} = start(Store, Cursor, ?ROOT, identity_supervisor),
     ok = sql_stream_store_actors:command(Root, {add, 5}),

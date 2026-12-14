@@ -9,8 +9,8 @@
 %% is `<<"said">>`, body `#{<<"from">> => From, <<"text">> => Text}`.
 %% Joining is `<<"joined">>`, leaving is `<<"left">>`, starting to
 %% write is `<<"typing">>`, stopping is `<<"idle">>`. Those four bodies
-%% are `#{<<"from">> => Name}`. Claims and renewals are not delivered
-%% to this callback. They are not chat events.
+%% are `#{<<"from">> => Name}`. A claim is not delivered to this
+%% callback. It is not a chat event.
 %%
 %% `handle_call/3` returns facts. It does not reply itself and does
 %% not return a new history.

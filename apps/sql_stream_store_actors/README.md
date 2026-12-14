@@ -87,7 +87,7 @@ ok = sql_stream_store_actors:close_child(Sup, <<"counter-1">>).
 
 `shred_tree/2` calls `sql_stream_store_crypto:crypto_shred/2`. Children first, then this stream. A failure leaves the parent readable. A second call is `ok`. It does not append `child_closed`. The next start of the parent does, if the parent key is still there. A start whose own key is gone returns `{error, shredded}` and does not fold. A process that is already running is not stopped. An append after shred creates a new key. The old events stay unreadable, and the next start fails as `decrypt_failed`, not `shredded`.
 
-`register`, `lease_ms`, and `renew_ms` have defaults. The lease is a minute. Renew is half of that. Change them when there is a measurement.
+`register` and `lease_ms` have defaults. The lease is a minute. A challenger waits that long before `taken_over`. The owner does not append to stay alive. `renew_ms` is ignored.
 
 ## HAL and HTTP
 

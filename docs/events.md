@@ -12,7 +12,7 @@ The bound is still the oldest open or quarantined child's `open_version` and `op
 
 `child_opened`, `child_closed`, `child_quarantined`, and `child_released` keep those type names. The cursor row is a stream version of `child_opened`. Renaming a directory type makes an existing row point at the wrong fact. Do not rename them. Do not add a directory type. Do not store the directory in the cursor table.
 
-`claimed`, `taken_over`, `renewed`, and `closed` keep those type names. Recovery already keys off them. They are the fence, not domain state.
+`claimed`, `taken_over`, and `closed` keep those type names. Recovery already keys off them. They are the fence, not domain state. The library no longer writes `renewed`. An old `renewed` is still dropped, and it still counts as a prior claim.
 
 ## What this removes
 
@@ -26,7 +26,7 @@ No compatibility read. A stream whose domain messages are type `state` folds onl
 
 One shell process per actor, plus a linked `gen_event` manager started in `init`, before the claim append.
 
-The shell owns the id, the store, the cursor, the expected version, registration, the lease timer, and, for a supervisor, the tree pid. It does not own domain state. It reads that back from the manager.
+The shell owns the id, the store, the cursor, the expected version, registration, and, for a supervisor, the tree pid. It does not own domain state. It reads that back from the manager. An idle owner writes nothing.
 
 The manager is where state lives. The runtime adds handlers with `gen_event:add_sup_handler`. A `{gen_event_EXIT, _, Reason}` stops the shell. A handler that disappears while the shell stays up is a lie.
 
@@ -50,7 +50,7 @@ Optional `handlers` in the start opts is a list of `Module | {Module, Args}`. Ea
 
 A command that emits a reserved type returns `{error, reserved_type}` and writes nothing.
 
-Reserved on every stream, applied by the shell, not delivered to any user handler: `claimed`, `taken_over`, `renewed`, `closed`.
+Reserved on every stream, applied by the shell, not delivered to any user handler: `claimed`, `taken_over`, `renewed`, `closed`. `renewed` stays reserved so an old row is not delivered and a command cannot emit it. The shell does not append it.
 
 ### `sql_stream_store_actors_gen_server`
 
@@ -116,7 +116,7 @@ Tail first, backwards, count 1, prefetch false. Then the forward reads. Then reg
 
 `shredded` stops before a forward read. A `closed` tail stops unless `reopen` is true. Recovery does not set `reopen`. An explicit open of a closed child still appends `claimed` on that child so the tail is no longer `closed`, then starts. The child's handlers still see the old events.
 
-The lease is a minute. Renew is half of that. `renew` appends `renewed`. `wrong_expected_version` on renew is `lost`: stop the tree, unregister, stop. Another renew error reschedules. It does not stop.
+A challenger still waits `lease_ms` before `taken_over`. The default is a minute. The owner does not renew. A lost append on a command is still `lost`: stop the tree, unregister, stop. An idle owner does not notice until it writes.
 
 `close/1` still appends `closed` on that actor's stream. An already closed tail appends nothing. `close_stream/2` is the same write without a process. A shredded stream appends nothing.
 

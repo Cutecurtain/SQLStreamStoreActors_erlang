@@ -97,15 +97,6 @@ handle_event({call, From}, _Request, _Name, State) ->
     reply(From, {error, bad_request}, State);
 handle_event(cast, EventContent, Name, State) ->
     decide(cast, EventContent, Name, State);
-handle_event(info, renew, _Name, State) ->
-    case sql_stream_store_actors_runtime:renew(State) of
-        {ok, State1} ->
-            {keep_state, State1};
-        {reschedule, State1} ->
-            {keep_state, State1};
-        {lost, State1} ->
-            {stop, normal, State1}
-    end;
 handle_event(info, {gen_event_EXIT, _, Reason}, _Name, State) ->
     sql_stream_store_actors_runtime:on_handler_exit(Reason, State);
 handle_event(info, Message, Name, State) ->

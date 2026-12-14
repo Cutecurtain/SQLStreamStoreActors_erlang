@@ -43,7 +43,7 @@ crash
 
 Ctrl-C the server process and run `./server` the same way. The clients wait and join again. The new supervisor opens the same child from the directory. The hub does not open it again. The room was not given the old list. It called `init/1`, then `handle_event/2`.
 
-`history` prints the handler. The stream version is the room stream. It is ahead of the event count. Claims and renewals are on that room stream. They are not chat events. The parent stream has `child_opened` and does not have `<<"said">>`, `<<"joined">>`, `<<"left">>`, `<<"typing">>`, or `<<"idle">>`. The child stream has those chat facts and does not have `child_opened`.
+`history` prints the handler. The stream version is the room stream. It is ahead of the event count. A claim is on that room stream. It is not a chat event. The parent stream has `child_opened` and does not have `<<"said">>`, `<<"joined">>`, `<<"left">>`, `<<"typing">>`, or `<<"idle">>`. The child stream has those chat facts and does not have `child_opened`.
 
 `who` prints who is connected. `quit` stops this shell.
 

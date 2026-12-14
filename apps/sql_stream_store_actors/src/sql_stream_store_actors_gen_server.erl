@@ -92,16 +92,7 @@ handle_call(_Request, _From, State) ->
 handle_cast(Msg, State) ->
     callback_async(handle_cast, Msg, State).
 
-%% `renew` and a handler exit are never delivered to the user.
-handle_info(renew, State) ->
-    case sql_stream_store_actors_runtime:renew(State) of
-        {ok, State1} ->
-            {noreply, State1};
-        {reschedule, State1} ->
-            {noreply, State1};
-        {lost, State1} ->
-            {stop, normal, State1}
-    end;
+%% A handler exit is never delivered to the user.
 handle_info({gen_event_EXIT, _, Reason}, State) ->
     sql_stream_store_actors_runtime:on_handler_exit(Reason, State);
 handle_info(Info, State) ->

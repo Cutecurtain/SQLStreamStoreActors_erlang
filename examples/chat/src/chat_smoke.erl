@@ -85,7 +85,7 @@ check(#{store := Store, cursor := Cursor}) ->
     after
         ignore_stop(Hub)
     end,
-    %% Membership only. claimed and renewed are also on these streams.
+    %% Membership only. claimed and taken_over are also on these streams.
     Parent = types(messages(Store, <<"smoke">>)),
     Child = types(messages(Store, <<"smoke/room">>)),
     true = lists:member(<<"child_opened">>, Parent),

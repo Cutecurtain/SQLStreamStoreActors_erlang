@@ -127,7 +127,7 @@ crash(Hub) ->
     case chat_hub:crash(Hub) of
         {ok, History, Version} ->
             io:format("room has ~b event(s). stream version ~b~n", [length(History), Version]),
-            io:format("claims and renewals are in that version. they are not messages.~n"),
+            io:format("a claim is in that version. it is not a message.~n"),
             print_messages(History);
         {error, Reason} ->
             io:format("restart failed: ~p~n", [Reason])
