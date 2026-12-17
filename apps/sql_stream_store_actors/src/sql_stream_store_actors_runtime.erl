@@ -68,7 +68,9 @@
     claim/3,
     child_spec/2,
     callback_shell/1,
-    code_change/3
+    code_change/3,
+    open_child_start/1,
+    has_call/1
 ]).
 
 -define(LEASE_MS, 60000).
@@ -108,8 +110,9 @@ handler_state(#{manager := Manager}) when is_pid(Manager) ->
 version(State) ->
     maps:get(expected, State).
 
-%% Only read. The directory handler owns the map. No handler is #{}.
-%% Do not fork the rules.
+%% Only read. A handler owns the map when one is installed. A
+%% supervisor with no shell keeps the same fold in `directory`. No
+%% second set of rules.
 -spec directory(map()) -> map().
 directory(#{manager := Manager}) when is_pid(Manager) ->
     try gen_event:call(Manager, sql_stream_store_actors_directory:handler_id(), state, infinity) of
@@ -121,10 +124,12 @@ directory(#{manager := Manager}) when is_pid(Manager) ->
         _:_ ->
             #{}
     end;
+directory(#{directory := Directory}) when is_map(Directory) ->
+    Directory;
 directory(_) ->
     #{}.
 
--spec which_children(map()) -> [{term(), pid() | undefined, worker, [module()]}].
+-spec which_children(map()) -> [{term(), pid() | undefined, worker | supervisor, [module()]}].
 which_children(State) ->
     tree_children(State).
 
@@ -203,18 +208,23 @@ claim(Store, Id, Opts) when is_binary(Id), is_map(Opts) ->
 
 -spec child_spec(term(), map()) -> map().
 child_spec(Id, Opts) ->
-    Modules = case callback_shell(maps:get(module, Opts, undefined)) of
+    Module = maps:get(module, Opts, undefined),
+    case callback_shell(Module) of
+        {ok, sql_stream_store_actors_supervisor} ->
+            child_spec(Id, Opts, [sql_stream_store_actors_supervisor], supervisor, infinity);
         {ok, Shell} ->
-            [Shell];
+            child_spec(Id, Opts, [Shell], worker, 5000);
         {error, start_failed} ->
-            [sql_stream_store_actors]
-    end,
+            child_spec(Id, Opts, [sql_stream_store_actors], worker, 5000)
+    end.
+
+child_spec(Id, Opts, Modules, Type, Shutdown) ->
     #{
         id => Id,
-        start => {sql_stream_store_actors, start_supervised, [Opts]},
+        start => {sql_stream_store_actors_runtime, open_child_start, [Opts]},
         restart => transient,
-        shutdown => 5000,
-        type => worker,
+        shutdown => Shutdown,
+        type => Type,
         modules => Modules
     }.
 
@@ -308,7 +318,10 @@ normalize(Opts) ->
         observed_at => maps:get(observed_at, Opts, undefined),
         kind => edge,
         expected => ?EXPECTED_VERSION_NO_STREAM,
-        tree => undefined,
+        tree => maps:get(tree, Opts, undefined),
+        supervisor => maps:get(supervisor, Opts, undefined),
+        pure => maps:get(pure, Opts, false),
+        directory => #{},
         registered => false,
         release_ids => [],
         manager => undefined,
@@ -343,6 +356,13 @@ prepare_tail(State) ->
 %% An explicit open of a closed id continues that stream. Recovery does
 %% not set `reopen`. The tail was read first. The forward read is the
 %% continuation, not a recovery of a closed stream.
+continue_closed(#{pure := true} = State, {ok, {message, #stream_message{stream_version = Version}}}) ->
+    case fold_pure(State#{expected => Version}) of
+        {ok, State1} ->
+            seeded_finish(State1);
+        {stop, _} = Stop ->
+            Stop
+    end;
 continue_closed(State, {ok, {message, #stream_message{stream_version = Version}}}) ->
     case install_handlers(State) of
         {stop, _} = Stop ->
@@ -356,6 +376,8 @@ continue_closed(State, {ok, {message, #stream_message{stream_version = Version}}
             end
     end.
 
+boot_fresh(#{pure := true} = State) ->
+    seeded_finish(State#{directory => #{}, release_ids => []});
 boot_fresh(State) ->
     case install_handlers(State) of
         {stop, _} = Stop ->
@@ -364,6 +386,13 @@ boot_fresh(State) ->
             finish(State1#{release_ids => []})
     end.
 
+boot_events(#{pure := true} = State) ->
+    case fold_pure(State) of
+        {ok, State1} ->
+            seeded_finish(State1);
+        {stop, _} = Stop ->
+            Stop
+    end;
 boot_events(State) ->
     case install_handlers(State) of
         {stop, _} = Stop ->
@@ -785,15 +814,13 @@ append_type(State, Type) ->
 
 start_open(#{kind := edge} = State) ->
     {ok, State};
-start_open(State) ->
-    case sql_stream_store_actors_tree:start_link() of
-        {ok, Tree} ->
-            State1 = State#{tree => Tree},
-            Open = open_in_order(directory(State1)),
-            {ok, lists:foldl(fun({Id, Child}, Acc) -> start_open_one(Acc, Id, Child) end, State1, Open)};
-        {error, Reason} ->
-            {stop, Reason}
-    end.
+%% The supervisor process already exists. Do not start another tree,
+%% and do not fold or claim here. That already happened above.
+start_open(#{tree := Tree} = State) when is_pid(Tree) ->
+    Open = open_in_order(directory(State)),
+    {ok, lists:foldl(fun({Id, Child}, Acc) -> start_open_one(Acc, Id, Child) end, State, Open)};
+start_open(_State) ->
+    {stop, {start_failed, #{kind => <<"start_failed">>}}}.
 
 start_open_one(State, Id, Child) ->
     case child_tail(State, Id) of
@@ -924,6 +951,8 @@ open_ref(Child, Kind) ->
         position => maps:get(open_position, Child, undefined)
     }.
 
+%% Shutdown, then delete, then the fact. `transient` does not restart
+%% `shutdown`. A kill would. A missing spec is not an error.
 quarantine_failed(State, Id, Kind, Ref) ->
     case Kind of
         <<"fold_failed">> ->
@@ -931,6 +960,7 @@ quarantine_failed(State, Id, Kind, Ref) ->
         _ ->
             write_poison(State, Id, Kind, Ref)
     end,
+    stop_otp_child(State, Id),
     case maps:get(status, maps:get(Id, directory(State), #{}), open) of
         quarantined ->
             State;
@@ -1068,13 +1098,21 @@ read_committed(State, Version) ->
 
 applied_version(State, Version) ->
     case apply_committed(State, Version) of
-        {ok, _Directory} ->
-            {ok, State#{expected => Version}};
+        {ok, Directory} ->
+            {ok, store_directory(State#{expected => Version}, Directory)};
         {error, {fold_failed, Ref}} ->
             {stop, {fold_failed, Ref}};
         {error, Reason} ->
             {stop, Reason}
     end.
+
+%% The handler owns the map. A pure supervisor stores the fold.
+store_directory(#{manager := Manager} = State, _Directory) when is_pid(Manager) ->
+    State;
+store_directory(State, Directory) when is_map(Directory) ->
+    State#{directory => Directory};
+store_directory(State, _Directory) ->
+    State.
 
 %% Explicit apply. Notify is a no-op on the directory handler, so the
 %% version-0 domain batch does not move it.
@@ -1092,7 +1130,9 @@ apply_directory(#{manager := Manager}, Messages) when is_pid(Manager), is_list(M
     catch
         _:Reason ->
             {error, Reason}
-    end.
+    end;
+apply_directory(State, Messages) when is_list(Messages) ->
+    sql_stream_store_actors_fold:directory(Messages, maps:get(directory, State, #{})).
 
 %% The stream version is the fence. Re-read it before a directory append
 %% so a claim that landed after the last local update is not a stale write.
@@ -1151,26 +1191,18 @@ notify_committed(State, Count, Version) ->
             Error
     end.
 
+%% The start function appends. This process does not. A bad id and an
+%% already open child come back from that function and write nothing.
 handle_open(ChildId, Module, Args, State) ->
     case maps:get(kind, State) of
         edge ->
             {reply, {error, not_a_supervisor}, State};
         supervisor ->
-            case sql_stream_store_actors_id:validate(ChildId) of
-                {error, bad_id} = Error ->
-                    {reply, Error, State};
-                ok ->
-                    case already_open(State, ChildId) of
-                        true ->
-                            {reply, {error, already_open}, State};
-                        false ->
-                            do_open(State, ChildId, Module, Args)
-                    end
-            end
+            open_armed(State, ChildId, Module, Args)
     end.
 
-already_open(State, ChildId) ->
-    case maps:get(ChildId, directory(State), undefined) of
+already_open_directory(Directory, ChildId) ->
+    case maps:get(ChildId, Directory, undefined) of
         #{status := open} ->
             true;
         #{status := quarantined} ->
@@ -1179,43 +1211,63 @@ already_open(State, ChildId) ->
             false
     end.
 
-do_open(State, ChildId, Module, Args) ->
-    Body = #{
-        <<"id_original">> => ChildId,
-        <<"module">> => atom_to_binary(Module, utf8),
-        <<"args">> => Args
-    },
-    case sql_stream_store_actors_io:append(
-        maps:get(store, State),
-        maps:get(id, State),
-        maps:get(expected, State),
-        <<"child_opened">>,
-        Body
-    ) of
-        {error, wrong_expected_version} ->
-            lost(State),
-            {stop, normal, {error, wrong_expected_version}, State};
-        {error, Reason} ->
-            {reply, {error, Reason}, State};
-        {ok, #append_result{current_version = Version} = Result} ->
-            State1 = State#{expected => Version},
-            ok = insert_cursor_once(State1, Result),
-            case apply_committed(State1, Version) of
-                {ok, _Directory} ->
-                    open_started(State1, ChildId, Module, Args);
-                {error, {fold_failed, Ref}} ->
-                    {stop, {fold_failed, Ref}, State1};
-                {error, Reason} ->
-                    {stop, Reason, State1}
-            end
+%% Holds the supervisor only as the caller of `start_child`. The append
+%% runs in the child's start function, on the inner tree. It does not
+%% call this process back.
+open_armed(State, ChildId, Module, Args) ->
+    State0 = refresh_expected(State),
+    Parent = self(),
+    arm_open(Parent, ChildId, #{
+        directory => directory(State0),
+        expected => maps:get(expected, State0)
+    }),
+    State1 = ensure_tree(State0),
+    Opts = open_opts(State1, ChildId, Module, Args),
+    Result = unwrap_start(supervisor:start_child(maps:get(tree, State1), child_spec(ChildId, Opts))),
+    %% The start function was not called. The spec is already in the
+    %% tree, so this is `already_open` and writes nothing.
+    Left = open_pending(Parent, ChildId),
+    clear_open(Parent, ChildId),
+    case Left of
+        true ->
+            stalled_open(State1, Result);
+        false ->
+            after_open(State1, ChildId, Result)
     end.
 
-%% The fold recorded the child, including `open_message_id`.
-open_started(State, ChildId, Module, Args) ->
-    Child = maps:get(ChildId, directory(State), #{module => Module, args => Args}),
-    State1 = ensure_tree(State),
-    _ = continue_closed_stream(maps:get(store, State1), ChildId),
-    case outcome(start_child(State1, ChildId, Child, false)) of
+open_opts(State, ChildId, Module, Args) ->
+    #{
+        store => maps:get(store, State),
+        cursor => maps:get(cursor, State),
+        id => ChildId,
+        module => Module,
+        args => Args,
+        register => global,
+        lease_ms => maps:get(lease_ms, State),
+        reopen => false,
+        parent => self(),
+        parent_id => maps:get(id, State)
+    }.
+
+stalled_open(State, {error, {already_started, _Pid}}) ->
+    {reply, {error, already_open}, State};
+stalled_open(State, {error, already_present}) ->
+    {reply, {error, already_open}, State};
+stalled_open(State, {error, already_open}) ->
+    {reply, {error, already_open}, State};
+stalled_open(State, Result) ->
+    after_open(State, undefined, Result).
+
+after_open(State, _ChildId, {error, bad_id}) ->
+    {reply, {error, bad_id}, State};
+after_open(State, _ChildId, {error, already_open}) ->
+    {reply, {error, already_open}, State};
+after_open(State, _ChildId, {error, wrong_expected_version}) ->
+    lost(State),
+    {stop, normal, {error, wrong_expected_version}, State};
+after_open(State, ChildId, Result) ->
+    State1 = refresh_and_apply(State),
+    case outcome(Result) of
         {ok, _Pid} ->
             {reply, ok, State1};
         {running, _Pid} ->
@@ -1227,6 +1279,50 @@ open_started(State, ChildId, Module, Args) ->
         {failed, Kind, Ref} ->
             {reply, {error, Kind}, quarantine_failed(State1, ChildId, Kind, Ref)}
     end.
+
+refresh_and_apply(State) ->
+    State1 = refresh_expected(State),
+    case maps:get(expected, State1) of
+        Version when is_integer(Version), Version >= 0 ->
+            case apply_committed(State1, Version) of
+                {ok, Directory} ->
+                    store_directory(State1, Directory);
+                _ ->
+                    State1
+            end;
+        _ ->
+            State1
+    end.
+
+%% `supervisor:start_child/2` wraps a start-function error as
+%% `{error, {Reason, Child}}`. `bad_id` and `already_open` must stay
+%% those atoms. They wrote nothing.
+unwrap_start({error, {bad_id, _Child}}) ->
+    {error, bad_id};
+unwrap_start({error, {already_open, _Child}}) ->
+    {error, already_open};
+unwrap_start({error, {wrong_expected_version, _Child}}) ->
+    {error, wrong_expected_version};
+unwrap_start({error, {closed, _Child}}) ->
+    {error, closed};
+unwrap_start({error, {shredded, _Child}}) ->
+    {error, shredded};
+unwrap_start({error, {{start_failed, Ref}, _Child}}) ->
+    {error, {start_failed, Ref}};
+unwrap_start({error, {{fold_failed, Ref}, _Child}}) ->
+    {error, {fold_failed, Ref}};
+unwrap_start({error, {{init_failed, Ref}, _Child}}) ->
+    {error, {init_failed, Ref}};
+unwrap_start({error, {init_failed, _Child}}) ->
+    {error, init_failed};
+unwrap_start({error, already_present}) ->
+    {error, already_open};
+unwrap_start({error, {already_started, Pid}}) ->
+    {error, {already_started, Pid}};
+unwrap_start({error, {{already_started, Pid}, _Child}}) ->
+    {error, {already_started, Pid}};
+unwrap_start(Other) ->
+    Other.
 
 insert_cursor_once(State, #append_result{current_version = Version, current_position = Position}) ->
     Cursor = maps:get(cursor, State),
@@ -1396,7 +1492,8 @@ stop_tree(#{tree := Tree}) when is_pid(Tree) ->
                     ok
             end,
             unlink(Tree),
-            exit(Tree, shutdown),
+            %% `shutdown` does not kill a trapping supervisor.
+            exit(Tree, kill),
             ok;
         false ->
             ok
@@ -1416,20 +1513,20 @@ tree_children(_) ->
 
 register_name(#{register := none}) ->
     ok;
-register_name(#{register := {local, Name}}) when is_atom(Name) ->
-    try register(Name, self()) of
+register_name(#{register := {local, Name}} = State) when is_atom(Name) ->
+    try register(Name, name_pid(State)) of
         true ->
             ok
     catch
         error:_ ->
             {already_started, whereis(Name)}
     end;
-register_name(#{register := global, id := Id}) ->
+register_name(#{register := global, id := Id} = State) ->
     case global:whereis_name(Id) of
         Pid when is_pid(Pid) ->
             {already_started, Pid};
         undefined ->
-            case global:register_name(Id, self()) of
+            case global:register_name(Id, name_pid(State)) of
                 yes ->
                     ok;
                 no ->
@@ -1437,22 +1534,27 @@ register_name(#{register := global, id := Id}) ->
             end
     end.
 
-unregister_name(#{registered := true, register := global, id := Id}) ->
-    case global:whereis_name(Id) of
-        Pid when Pid =:= self() ->
-            global:unregister_name(Id),
-            ok;
-        _ ->
-            ok
-    end;
-unregister_name(#{registered := true, register := {local, Name}}) when is_atom(Name) ->
-    case whereis(Name) of
-        Pid when Pid =:= self() ->
-            erlang:unregister(Name),
-            ok;
-        _ ->
-            ok
-    end;
+%% The registered process is the supervisor when this shell has one.
+%% An edge still registers itself.
+name_pid(#{supervisor := Sup}) when is_pid(Sup) ->
+    Sup;
+name_pid(_) ->
+    self().
+
+unregister_if(Pid, Pid, Fun) when is_pid(Pid) ->
+    Fun(),
+    ok;
+unregister_if(_, _, _) ->
+    ok.
+
+unregister_name(#{registered := true, register := global, id := Id} = State) ->
+    unregister_if(global:whereis_name(Id), name_pid(State), fun() ->
+        global:unregister_name(Id)
+    end);
+unregister_name(#{registered := true, register := {local, Name}} = State) when is_atom(Name) ->
+    unregister_if(whereis(Name), name_pid(State), fun() ->
+        erlang:unregister(Name)
+    end);
 unregister_name(_) ->
     ok.
 
@@ -1540,6 +1642,160 @@ load_module(_) ->
 exported(Module, Fun, Arity) ->
     code:ensure_loaded(Module),
     erlang:function_exported(Module, Fun, Arity).
+
+-spec has_call(term()) -> boolean().
+has_call(Module) when is_atom(Module) ->
+    exported(Module, handle_call, 3);
+has_call(_) ->
+    false.
+
+%% Claim and the directory fold, for a supervisor with no shell. The
+%% same fold function. No version-0 domain read. No handler.
+fold_pure(State) ->
+    case directory_read(State) of
+        {error, Reason} ->
+            {stop, Reason};
+        {ok, Messages, Tip, HadRow} ->
+            case sql_stream_store_actors_fold:directory(Messages) of
+                {error, {fold_failed, Ref}} ->
+                    case write_poison(State, maps:get(id, State), <<"fold_failed">>, Ref) of
+                        {ok, _} ->
+                            {stop, {fold_failed, Ref}};
+                        Other ->
+                            {stop, {poison_failed, Other}}
+                    end;
+                {error, Reason} ->
+                    {stop, Reason};
+                {ok, Directory} ->
+                    ok = write_bound(State, HadRow, Directory, Tip),
+                    {ok, State#{
+                        directory => Directory,
+                        release_ids => quarantined_ids(Directory)
+                    }}
+            end
+    end.
+
+seeded_finish(State) ->
+    case seed_user(State) of
+        {ok, State1} ->
+            finish(State1);
+        {stop, _} = Stop ->
+            Stop
+    end.
+
+%% The seed is not written. A missing `init/1` seeds the args.
+seed_user(State) ->
+    Module = maps:get(module, State),
+    Args = maps:get(args, State),
+    case exported(Module, init, 1) of
+        false ->
+            {ok, State#{seed => Args}};
+        true ->
+            try Module:init(Args) of
+                {ok, Seed} ->
+                    {ok, State#{seed => Seed}};
+                {error, _} ->
+                    {stop, init_failed};
+                _ ->
+                    {stop, init_failed}
+            catch
+                _:_ ->
+                    {stop, init_failed}
+            end
+    end.
+
+%% Child start. Boot and restart have no token, so they only call
+%% `start_supervised`. A later `start_child` arms a token. This
+%% function then appends `child_opened` and starts. It does not call
+%% the supervisor back.
+-spec open_child_start(map()) -> {ok, pid()} | {ok, pid(), term()} | {error, term()}.
+open_child_start(Opts) when is_map(Opts) ->
+    Parent = maps:get(parent, Opts, undefined),
+    Id = maps:get(id, Opts),
+    case take_open(Parent, Id) of
+        none ->
+            sql_stream_store_actors:start_supervised(Opts);
+        {append, Snap} ->
+            append_then_start(Opts, Snap)
+    end.
+
+append_then_start(Opts, #{directory := Directory, expected := Expected}) ->
+    ChildId = maps:get(id, Opts),
+    case sql_stream_store_actors_id:validate(ChildId) of
+        {error, bad_id} ->
+            {error, bad_id};
+        ok ->
+            case already_open_directory(Directory, ChildId) of
+                true ->
+                    {error, already_open};
+                false ->
+                    write_opened(Opts, Expected)
+            end
+    end.
+
+write_opened(Opts, Expected) ->
+    ChildId = maps:get(id, Opts),
+    Module = maps:get(module, Opts),
+    Body = #{
+        <<"id_original">> => ChildId,
+        <<"module">> => atom_to_binary(Module, utf8),
+        <<"args">> => maps:get(args, Opts, #{})
+    },
+    Store = maps:get(store, Opts),
+    ParentId = maps:get(parent_id, Opts),
+    case sql_stream_store_actors_io:append(Store, ParentId, Expected, <<"child_opened">>, Body) of
+        {ok, Result} ->
+            _ = insert_cursor_once(parent_state(Opts, Expected), Result),
+            _ = continue_closed_stream(Store, ChildId),
+            sql_stream_store_actors:start_supervised(Opts);
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+parent_state(Opts, Expected) ->
+    #{
+        store => maps:get(store, Opts),
+        cursor => maps:get(cursor, Opts),
+        id => maps:get(parent_id, Opts),
+        expected => Expected
+    }.
+
+-define(OPEN_TOKENS, sql_stream_store_actors_open_tokens).
+
+arm_open(Parent, Id, Snap) ->
+    ensure_tokens(),
+    ets:insert(?OPEN_TOKENS, {{Parent, Id}, Snap}),
+    ok.
+
+take_open(Parent, Id) ->
+    ensure_tokens(),
+    case ets:take(?OPEN_TOKENS, {Parent, Id}) of
+        [{{Parent, Id}, Snap}] ->
+            {append, Snap};
+        [] ->
+            none
+    end.
+
+clear_open(Parent, Id) ->
+    ensure_tokens(),
+    ets:delete(?OPEN_TOKENS, {Parent, Id}),
+    ok.
+
+open_pending(Parent, Id) ->
+    ensure_tokens(),
+    ets:member(?OPEN_TOKENS, {Parent, Id}).
+
+ensure_tokens() ->
+    case ets:whereis(?OPEN_TOKENS) of
+        undefined ->
+            try ets:new(?OPEN_TOKENS, [named_table, public, set])
+            catch
+                error:badarg ->
+                    ok
+            end;
+        _ ->
+            ok
+    end.
 
 lease_types() ->
     [<<"claimed">>, <<"taken_over">>, <<"renewed">>, <<"closed">>].

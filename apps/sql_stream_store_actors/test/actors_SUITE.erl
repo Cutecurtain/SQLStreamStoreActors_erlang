@@ -143,7 +143,11 @@ restart_same_id_no_second_id(Config) ->
     Store = store(World),
     Id = <<"actor-restart">>,
     {ok, Sup} = actors_ct:start(World, Id, actors_supervisor),
-    ok = sql_stream_store_actors:open_child(Sup, <<"child-1">>, actors_edge, #{}),
+    Before = actors_ct:messages(Store, Id),
+    {error, bad_child_spec} = supervisor:start_child(Sup, #{id => <<"child-1">>}),
+    {error, bad_child_spec} = supervisor:start_child(Sup, {<<"child-1">>, actors_edge}),
+    Before = actors_ct:messages(Store, Id),
+    {ok, Child} = supervisor:start_child(Sup, {<<"child-1">>, {actors_edge, #{}}}),
     Child = global:whereis_name(<<"child-1">>),
     true = is_pid(Child),
     true = is_pid(global:whereis_name(Id)),
@@ -617,7 +621,7 @@ fold_raise_supervisor_stays(Config) ->
     {error, <<"fold_failed">>} = sql_stream_store_actors:open_child(Sup, <<"bad">>, actors_poison, #{}),
     true = is_process_alive(Sup),
     0 = sql_stream_store_actors:command(<<"good">>, get),
-    Kids = sql_stream_store_actors:which_children(Sup),
+    Kids = supervisor:which_children(Sup),
     false = lists:keymember(<<"bad">>, 1, Kids),
     true = lists:keymember(<<"good">>, 1, Kids).
 

@@ -1,6 +1,13 @@
 %%%-------------------------------------------------------------------
 %% @doc Supervisor shell. The user module is not a gen_server.
 %%
+%% The registered process is the supervisor. This shell stays beside
+%% it only when the user module exports `handle_call/3`. Claim and
+%% the directory fold for that shell stay here. A supervisor with no
+%% `handle_call/3` has no shell. Its `init` claims and folds. A later
+%% `child_opened` is appended by the child start function. Quarantine
+%% is unchanged.
+%%
 %% The runtime is boot, claim, append, notify, poison, and the tree.
 %% This process reads handler state, calls the user callback, then
 %% appends. It does not own domain state. It does not own the
@@ -62,9 +69,52 @@
     code_change/3
 ]).
 
+%% A supervisor with `handle_call/3` keeps this shell. One without
+%% does not. The registered pid is the supervisor either way.
 -spec start(map()) -> {ok, pid()} | ignore | {error, term()}.
 start(Opts) ->
-    gen_server:start(?MODULE, Opts, []).
+    case sql_stream_store_actors_runtime:has_call(maps:get(module, Opts, undefined)) of
+        true ->
+            start_with_shell(Opts);
+        false ->
+            sql_stream_store_actors_tree:start_pure(Opts)
+    end.
+
+start_with_shell(Opts) ->
+    case sql_stream_store_actors_tree:start_front() of
+        {ok, Sup, Inner} ->
+            start_shell(Opts#{supervisor => Sup, tree => Inner}, Sup);
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+start_shell(Opts, Sup) ->
+    case gen_server:start(?MODULE, Opts, []) of
+        {ok, Shell} ->
+            case sql_stream_store_actors_tree:attach_shell(Sup, Shell) of
+                ok ->
+                    {ok, Sup};
+                {error, Reason} ->
+                    exit(Shell, kill),
+                    stop_front(Sup),
+                    {error, Reason}
+            end;
+        ignore ->
+            stop_front(Sup),
+            ignore;
+        {error, _} = Error ->
+            stop_front(Sup),
+            Error
+    end.
+
+stop_front(Sup) ->
+    try gen_server:stop(Sup, shutdown, infinity) of
+        _ ->
+            ok
+    catch
+        _:_ ->
+            ok
+    end.
 
 %% Adds the directory handler. Seed `#{}. The runtime calls this after
 %% the manager starts. A second call does not add another handler.
@@ -90,12 +140,19 @@ add_directory(Manager, Id) ->
     end.
 
 init(Opts) ->
+    monitor_supervisor(maps:get(supervisor, Opts, undefined)),
     case sql_stream_store_actors_runtime:boot(Opts) of
         {ok, State} ->
             {ok, State, {continue, release}};
         {stop, Reason} ->
             {stop, Reason}
     end.
+
+monitor_supervisor(Sup) when is_pid(Sup) ->
+    monitor(process, Sup),
+    ok;
+monitor_supervisor(_) ->
+    ok.
 
 %% Sync is a later call. This only releases.
 handle_continue(release, State) ->
@@ -126,7 +183,10 @@ handle_call(_Request, _From, State) ->
 handle_cast(Msg, State) ->
     callback_async(handle_cast, Msg, State).
 
-%% A handler exit is never delivered to the user.
+%% A handler exit is never delivered to the user. The supervisor
+%% dying is not a user message either.
+handle_info({'DOWN', _, process, Sup, Reason}, #{supervisor := Sup} = State) when is_pid(Sup) ->
+    {stop, Reason, State};
 handle_info({gen_event_EXIT, _, Reason}, State) ->
     sql_stream_store_actors_runtime:on_handler_exit(Reason, State);
 handle_info(Info, State) ->

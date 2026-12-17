@@ -24,9 +24,9 @@ No compatibility read. A stream whose domain messages are type `state` folds onl
 
 ## Process
 
-One shell process per actor, plus a linked `gen_event` manager started in `init`, before the claim append.
+An edge is one shell process, plus a linked `gen_event` manager started in `init`, before the claim append. A supervisor with `handle_call/3` is the same, and the shell stays beside the registered supervisor. A supervisor with no `handle_call/3` has no shell and no manager. That registered process is the supervisor. Its `init` claims, then folds the directory, before children start.
 
-The shell owns the id, the store, the cursor, the expected version, registration, and, for a supervisor, the tree pid. It does not own domain state. It reads that back from the manager. An idle owner writes nothing.
+The shell, when there is one, owns the id, the store, the cursor, the expected version, registration, and, for a supervisor, the tree pid. It does not own domain state. It reads that back from the manager. An idle owner writes nothing. A supervisor with no shell owns those itself. The directory fold is the same function, cached. There is no second set of rules.
 
 The manager is where state lives. The runtime adds handlers with `gen_event:add_sup_handler`. A `{gen_event_EXIT, _, Reason}` stops the shell. A handler that disappears while the shell stays up is a lie.
 
@@ -36,7 +36,7 @@ Notify never runs before a successful append. A crash between append and notify 
 
 `sql_stream_store_actors:start_link/1` reads the `behaviour` attribute, and `behavior` the same way. One of the three below. Two is `start_failed`. The public functions stay on `sql_stream_store_actors`. Callers do not name the shell.
 
-One `start_supervised`. It picks the shell, links only after success, and waits for the continue. A failed `init` does not exit the caller. Do not copy that path into each shell. The tree child spec starts through that function. `sql_stream_store_actors_tree` stays a `one_for_one` supervisor. Quarantined children stay out of it.
+One `start_supervised`. It picks the shell, links only after success, and waits for the continue. A supervisor with no `handle_call/3` returns the supervisor pid from that same function. Its claim and directory fold finish in `init`, before `sync`. A failed `init` does not exit the caller. Do not copy that path into each shell. The tree child spec starts through that function. `sql_stream_store_actors_tree` stays a `one_for_one` supervisor. Quarantined children stay out of it.
 
 `sql_stream_store_actors_server` stops being the process module. The boot, claim, append, poison, and tree calls move to a runtime the shells share. Do not leave the old `gen_server` startable.
 
@@ -88,11 +88,11 @@ A call returns `{keep_state, Reply, [Event]}`. A cast or info returns `{keep_sta
 
 The exception. This behaviour has predetermined rules. The caller does not reimplement them. A user handler cannot replace them.
 
-The behaviour installs its own supervised handler. That handler is the directory. It is not the user module. `directory/1` reads that handler. `which_children/1` still reads the OTP tree. Do not conflate them.
+A supervisor with a shell installs its own supervised handler. That handler is the directory. It is not the user module. `directory/1` reads that handler. A supervisor with no shell has nowhere to put a handler. `directory/1` is the same fold, cached. `which_children/1` still reads the OTP tree. Do not conflate them.
 
 `handle_event/2` on the user module is optional. Missing means user events do not change domain state. A present function that raises is `fold_failed`. The directory handler ignores user types. The user handler does not see directory types or lease types.
 
-`handle_call/3`, `handle_cast/2`, `handle_info/2` are the gen_server shapes above. Optional. A supervisor with no domain, `actors_pure`, implements neither `handle_call/3` nor `handle_event/2`.
+`handle_call/3`, `handle_cast/2`, `handle_info/2` are the gen_server shapes above. Optional. A supervisor with no `handle_call/3` has no shell. `actors_pure` implements neither `handle_call/3` nor `handle_event/2`. A supervisor that still has `handle_call/3` stays a gen_server shell beside the supervisor. Do not invent a second process to put those callbacks on the supervisor pid.
 
 `open_child/4` and `close_child/2` stay API calls. They append the directory events. They are not callbacks. On a supervisor stream those four types are reserved. A command cannot emit them. On an edge they are ordinary names if a caller emits them. An edge has no directory handler.
 
@@ -106,7 +106,7 @@ The directory handler applies only these rules. Anything else does not change th
 
 `child_released` moves `quarantined` to `open`. Any other status, including a missing id, changes nothing.
 
-Start still opens children in `open_version` order. A child tail of `closed` or shredded still appends `child_closed` on the parent and does not start that child. Quarantine release still runs in `handle_continue`, after the process is up. A failed release does not exit `init` and does not restart the shell. `fold_failed` on the child still does not append a second poison from the parent. The child already wrote it.
+Start still opens children in `open_version` order. A child tail of `closed` or shredded still appends `child_closed` on the parent and does not start that child. A later child is `supervisor:start_child/2`. Its start function appends `child_opened`, then calls `start_supervised`. It does not call the supervisor back. `{error, bad_id}` and `{error, already_open}` come back from that function and write nothing. Quarantine release for a shell still runs in `handle_continue`, after the process is up. A supervisor with no shell releases at the end of `init`. A failed release does not exit `init` and does not restart the shell. `fold_failed` on the child still does not append a second poison from the parent. The child already wrote it.
 
 `open_child` of a bad id is `{error, bad_id}` and writes nothing. An already open or quarantined child is `{error, already_open}`. An edge that is asked to open a child is `{error, not_a_supervisor}`.
 

@@ -28,8 +28,10 @@
 %% pid or `{via, global, Id}` with the same request tuples:
 %% `{command, Command}`, `{open_child, ChildId, Module, Args}`,
 %% `{close_child, ChildId}`, `close`, `fold`, `version`, `directory`,
-%% `which_children`, `sync`. `close_stream/2` and `claim/3` do not
-%% need a process.
+%% `which_children`, `sync`. A supervisor pid is the registered
+%% process. `which_children/1` and `open_child/4` on it are
+%% `supervisor:which_children/1` and `supervisor:start_child/2`.
+%% `close_stream/2` and `claim/3` do not need a process.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -136,7 +138,21 @@ command(Id, Command) when is_binary(Id) ->
 
 -spec open_child(pid(), binary(), module(), term()) -> ok | {error, term()}.
 open_child(Pid, ChildId, Module, Args) when is_pid(Pid), is_binary(ChildId), is_atom(Module) ->
-    gen_server:call(Pid, {open_child, ChildId, Module, Args}, infinity).
+    case sql_stream_store_actors_tree:is_supervisor(Pid) of
+        true ->
+            started(supervisor:start_child(Pid, {ChildId, {Module, Args}}));
+        false ->
+            gen_server:call(Pid, {open_child, ChildId, Module, Args}, infinity)
+    end.
+
+started({ok, _Pid}) ->
+    ok;
+started({ok, _Pid, _Info}) ->
+    ok;
+started({error, Reason}) ->
+    {error, Reason};
+started(Other) ->
+    {error, Other}.
 
 -spec close_child(pid(), binary()) -> ok | {error, term()}.
 close_child(Pid, ChildId) when is_pid(Pid), is_binary(ChildId) ->
@@ -164,9 +180,14 @@ version(Pid) when is_pid(Pid) ->
 directory(Pid) when is_pid(Pid) ->
     gen_server:call(Pid, directory, infinity).
 
--spec which_children(pid()) -> [{term(), pid() | undefined, worker, [module()]}].
+-spec which_children(pid()) -> [{term(), pid() | undefined, worker | supervisor, [module()]}].
 which_children(Pid) when is_pid(Pid) ->
-    gen_server:call(Pid, which_children, infinity).
+    case sql_stream_store_actors_tree:is_supervisor(Pid) of
+        true ->
+            supervisor:which_children(Pid);
+        false ->
+            gen_server:call(Pid, which_children, infinity)
+    end.
 
 -spec claim(sql_stream_store:store(), binary(), map()) ->
     ok | {already_started, pid()} | {error, term()}.
