@@ -35,7 +35,7 @@ ok = sql_stream_store_actors:command(Pid, {add, 1}),
 
 `module` is your callback. The user module has `-behaviour(sql_stream_store_actors_gen_server)`, `-behaviour(sql_stream_store_actors_gen_statem)`, or `-behaviour(sql_stream_store_actors_supervisor)`. One of those three. Two, or none, is `start_failed`. It is not an edge. `kind/0` is gone.
 
-`init/1` is optional for `sql_stream_store_actors_gen_server` and `sql_stream_store_actors_supervisor`. It is the seed. It is not written. It receives the args from `start_link` or from `open_child`. Missing `init/1` seeds the args. A restart calls `init/1` again, then notifies. It does not pass the old domain in. The init arguments are not the state.
+`init/1` is optional for `sql_stream_store_actors_gen_server`. It is the seed. It is not written. It receives the args from `start_link` or from `open_child`. Missing `init/1` seeds the args. A restart calls `init/1` again, then notifies. It does not pass the old domain in. The init arguments are not the state. On a supervisor, `init/1` is the flags and the child list, not the domain seed. Missing supervisor `init/1` is `one_for_one`, intensity 1, period 5, and no static children. A shell's domain seed is the start args.
 
 Decide returns facts. `handle_event({Type, Body}, State) -> State` applies them. `Type` is a binary the callback chose. `Body` is the decoded JSON term. This is the only writer of that handler's state. The library does not write type `<<"state">>`. A caller may choose that name. The library must not.
 
@@ -62,13 +62,19 @@ handle_call({add, D}, _From, N) when is_integer(D) ->
     {reply, ok, [{<<"n">>, #{<<"n">> => N + D}}]}.
 ```
 
-A supervisor uses `-behaviour(sql_stream_store_actors_supervisor)`. It does not export `kind/0`. `open_child` and `close_child` stay API calls. Directory types stay `child_opened`, `child_closed`, `child_quarantined`, `child_released`. A pure supervisor implements neither `handle_call/3` nor `handle_event/2`.
+A supervisor uses `-behaviour(sql_stream_store_actors_supervisor)`. It does not export `kind/0`. `init/1` returns `{ok, {Flags, ChildSpecs}}`, the same shape as `supervisor`. Flags are `one_for_one`, `one_for_all`, or `rest_for_one`, plus intensity and period. Omitted keys are `one_for_one`, intensity 1, period 5. `simple_one_for_one` is rejected. It does not name a stream id. `open_child` and `close_child` stay API calls. Directory types stay `child_opened`, `child_closed`, `child_quarantined`, `child_released`. A pure supervisor implements neither `handle_call/3` nor `handle_event/2`.
 
-A supervisor opens children. The child id is that child's stream id. The module and args are written on the parent stream. A restart of the parent reads that stream and starts the children that are still open. It does not remember them in the process.
+A supervisor opens children. The child id is that child's stream id. The module and args are written on the parent stream as `child_opened`. The directory fold applies those facts. A restart of the parent reads that stream and starts the children that are still open. It does not remember them in the process. A child in the init list that is already open is not written again. `restart` on a child spec defaults to `transient`. The library sets shutdown and type.
 
 ```erlang
 -module(root).
 -behaviour(sql_stream_store_actors_supervisor).
+-export([init/1]).
+
+init(_Args) ->
+    {ok, {#{strategy => one_for_one, intensity => 1, period => 5}, [
+        {<<"counter-1">>, {counter, #{}}}
+    ]}}.
 ```
 
 ```erlang
@@ -78,8 +84,8 @@ A supervisor opens children. The child id is that child's stream id. The module 
     id => <<"root">>,
     module => root
 }),
-ok = sql_stream_store_actors:open_child(Sup, <<"counter-1">>, counter, #{}),
 ok = sql_stream_store_actors:command(<<"counter-1">>, {add, 1}),
+ok = sql_stream_store_actors:open_child(Sup, <<"counter-2">>, counter, #{}),
 ok = sql_stream_store_actors:close_child(Sup, <<"counter-1">>).
 ```
 

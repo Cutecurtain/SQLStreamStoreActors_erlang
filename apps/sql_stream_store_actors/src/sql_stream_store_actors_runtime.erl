@@ -222,7 +222,7 @@ child_spec(Id, Opts, Modules, Type, Shutdown) ->
     #{
         id => Id,
         start => {sql_stream_store_actors_runtime, open_child_start, [Opts]},
-        restart => transient,
+        restart => maps:get(restart, Opts, transient),
         shutdown => Shutdown,
         type => Type,
         modules => Modules
@@ -321,6 +321,8 @@ normalize(Opts) ->
         tree => maps:get(tree, Opts, undefined),
         supervisor => maps:get(supervisor, Opts, undefined),
         pure => maps:get(pure, Opts, false),
+        sup_flags => maps:get(sup_flags, Opts, undefined),
+        static_children => maps:get(static_children, Opts, []),
         directory => #{},
         registered => false,
         release_ids => [],
@@ -423,7 +425,7 @@ install_handlers(State) ->
 
 seed_all(State) ->
     Module = maps:get(module, State),
-    case call_init(Module, maps:get(args, State), maps:get(behaviour, State)) of
+    case behaviour_seed(State) of
         {error, init_failed} ->
             {stop, init_failed};
         {ok, Seed} ->
@@ -434,6 +436,14 @@ seed_all(State) ->
                     Stop
             end
     end.
+
+%% Supervisor `init/1` already ran in the registered process. It
+%% returned flags and children, not a domain. The shell seed is the
+%% start args. Do not call it again.
+behaviour_seed(#{sup_flags := Flags, args := Args}) when is_map(Flags) ->
+    {ok, Args};
+behaviour_seed(State) ->
+    call_init(maps:get(module, State), maps:get(args, State), maps:get(behaviour, State)).
 
 seed_extras([], Acc) ->
     {ok, lists:reverse(Acc)};
@@ -818,9 +828,64 @@ start_open(#{kind := edge} = State) ->
 %% and do not fold or claim here. That already happened above.
 start_open(#{tree := Tree} = State) when is_pid(Tree) ->
     Open = open_in_order(directory(State)),
-    {ok, lists:foldl(fun({Id, Child}, Acc) -> start_open_one(Acc, Id, Child) end, State, Open)};
+    State1 = lists:foldl(fun({Id, Child}, Acc) -> start_open_one(Acc, Id, Child) end, State, Open),
+    open_static(State1);
 start_open(_State) ->
     {stop, {start_failed, #{kind => <<"start_failed">>}}}.
+
+%% Init children the directory does not already have open. A closed
+%% static child is opened again: a supervisor restart starts its init
+%% list. A quarantined one stays with release. An already open one
+%% was started above and is not appended again.
+open_static(State) ->
+    open_static(maps:get(static_children, State, []), State).
+
+open_static([], State) ->
+    {ok, State};
+open_static([Spec | Rest], State) ->
+    case ensure_static(State, Spec) of
+        {ok, State1} ->
+            open_static(Rest, State1);
+        {stop, Reason} ->
+            {stop, Reason}
+    end.
+
+ensure_static(State, #{id := Id, module := Module, args := Args}) ->
+    case maps:get(status, maps:get(Id, directory(State), #{}), missing) of
+        open ->
+            {ok, State};
+        quarantined ->
+            {ok, State};
+        _ ->
+            static_open(State, Id, Module, Args)
+    end.
+
+static_open(State, Id, Module, Args) ->
+    case open_child(State, Id, Module, Args) of
+        {reply, ok, State1} ->
+            {ok, State1};
+        {reply, {error, _}, State1} ->
+            {ok, State1};
+        {stop, Reason, _Reply, _State} ->
+            {stop, Reason};
+        {stop, Reason, _State} ->
+            {stop, Reason}
+    end.
+
+restart_of(State, Id) ->
+    case static_spec(maps:get(static_children, State, []), Id) of
+        #{restart := Restart} ->
+            Restart;
+        _ ->
+            transient
+    end.
+
+static_spec([], _Id) ->
+    undefined;
+static_spec([#{id := Id} = Spec | _], Id) ->
+    Spec;
+static_spec([_ | Rest], Id) ->
+    static_spec(Rest, Id).
 
 start_open_one(State, Id, Child) ->
     case child_tail(State, Id) of
@@ -900,7 +965,8 @@ start_child(State, Id, Child, Reopen) ->
                         args => maps:get(args, Child, #{}),
                         register => global,
                         lease_ms => maps:get(lease_ms, State),
-                        reopen => Reopen
+                        reopen => Reopen,
+                        restart => restart_of(State, Id)
                     },
                     supervisor:start_child(maps:get(tree, State), child_spec(Id, Opts))
             end
@@ -1246,7 +1312,8 @@ open_opts(State, ChildId, Module, Args) ->
         lease_ms => maps:get(lease_ms, State),
         reopen => false,
         parent => self(),
-        parent_id => maps:get(id, State)
+        parent_id => maps:get(id, State),
+        restart => restart_of(State, ChildId)
     }.
 
 stalled_open(State, {error, {already_started, _Pid}}) ->
@@ -1684,6 +1751,9 @@ seeded_finish(State) ->
     end.
 
 %% The seed is not written. A missing `init/1` seeds the args.
+%% Same skip as the shell. `init/1` already returned flags.
+seed_user(#{sup_flags := Flags, args := Args} = State) when is_map(Flags) ->
+    {ok, State#{seed => Args}};
 seed_user(State) ->
     Module = maps:get(module, State),
     Args = maps:get(args, State),

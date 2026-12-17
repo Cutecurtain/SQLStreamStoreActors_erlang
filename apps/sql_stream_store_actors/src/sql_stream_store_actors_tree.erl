@@ -11,9 +11,12 @@
 %% A shell, when the user module exports `handle_call/3`, is linked
 %% beside this process. It is not a child. A supervisor with no
 %% `handle_call/3` has no shell. That `init` claims and folds the
-%% directory. Children run under the inner `one_for_one` supervisor,
-%% intensity 10, period 60. A later start appends `child_opened` in
+%% directory. Children run under the inner supervisor. Its flags come
+%% from the user `init/1`. A later start appends `child_opened` in
 %% the child start function. It does not call this process back.
+%% `one_for_all` and `rest_for_one` only restart children already in
+%% that tree. Those are children the directory opened. The restart
+%% start function does not append another `child_opened`.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -23,7 +26,7 @@
 
 -export([
     start_link/0,
-    start_front/0,
+    start_front/1,
     start_pure/1,
     attach_shell/2,
     is_supervisor/1,
@@ -37,26 +40,26 @@
 
 -define(PIDS, sql_stream_store_actors_supervisor_pids).
 
-%% Inner tree. Unchanged flags. The shell starts children here.
+%% Fallback tree. A supervisor passes its own flags.
 -spec start_link() -> {ok, pid()} | {error, term()}.
 start_link() ->
-    supervisor:start_link(?MODULE, []).
+    supervisor:start_link(?MODULE, {flags, sql_stream_store_actors_supervisor:default_flags()}).
 
 %% Registered process. Not linked to the caller. `start_supervised`
-%% links after the shell is up.
--spec start_front() -> {ok, pid(), pid()} | {error, term()}.
-start_front() ->
-    case gen_server:start(?MODULE, front, []) of
+%% links after the shell is up. User `init/1` runs in this process.
+-spec start_front(map()) -> {ok, pid(), pid(), map()} | ignore | {error, term()}.
+start_front(Opts) when is_map(Opts) ->
+    case gen_server:start(?MODULE, {front, Opts}, []) of
         {ok, Sup} ->
-            case gen_server:call(Sup, inner, infinity) of
-                {ok, Inner} when is_pid(Inner) ->
-                    {ok, Sup, Inner};
+            case gen_server:call(Sup, take_config, infinity) of
+                {ok, Inner, Config} when is_pid(Inner) ->
+                    {ok, Sup, Inner, Config};
                 Other ->
                     _ = stop_quiet(Sup),
                     {error, Other}
             end;
         ignore ->
-            {error, ignore};
+            ignore;
         {error, Reason} ->
             {error, Reason}
     end.
@@ -68,7 +71,7 @@ start_pure(Opts) when is_map(Opts) ->
         {ok, Sup} ->
             {ok, Sup};
         ignore ->
-            {error, ignore};
+            ignore;
         {error, Reason} ->
             {error, Reason}
     end.
@@ -90,34 +93,22 @@ is_supervisor(Pid) when is_pid(Pid) ->
 is_supervisor(_) ->
     false.
 
-%% One_for_one, intensity 10, period 60. No children yet. The shell
-%% starts them after the claim. Do not fold here.
-init([]) ->
-    {ok, {#{strategy => one_for_one, intensity => 10, period => 60}, []}};
-init(front) ->
+%% Flags from the user `init/1`. No children yet. The shell, or the
+%% pure boot, starts them after the claim. Do not fold here.
+init({flags, Flags}) when is_map(Flags) ->
+    {ok, {Flags, []}};
+init({front, Opts}) ->
     %% A supervisor traps exits. This process is linked to the inner
     %% tree and the shell. Without this, killing the tree kills the
     %% registered pid, and that kills the caller.
     process_flag(trap_exit, true),
-    ensure_pids(),
-    case supervisor:start_link(?MODULE, []) of
-        {ok, Inner} ->
-            ets:insert(?PIDS, {self(), true}),
-            {ok, #{inner => Inner, shell => undefined}};
-        {error, Reason} ->
-            {stop, Reason}
-    end;
+    front_init(Opts);
 init({pure, Opts}) ->
     process_flag(trap_exit, true),
-    ensure_pids(),
-    case supervisor:start_link(?MODULE, []) of
-        {ok, Inner} ->
-            ets:insert(?PIDS, {self(), true}),
-            pure_boot(Opts#{tree => Inner, supervisor => self(), pure => true}, Inner);
-        {error, Reason} ->
-            {stop, Reason}
-    end.
+    pure_init(Opts).
 
+handle_call(take_config, _From, #{inner := Inner, sup_flags := Flags, static_children := Children} = State) ->
+    {reply, {ok, Inner, #{sup_flags => Flags, static_children => Children}}, State};
 handle_call(inner, _From, #{inner := Inner} = State) ->
     {reply, {ok, Inner}, State};
 handle_call({attach_shell, Shell}, _From, State) when is_pid(Shell) ->
@@ -187,7 +178,10 @@ handle_info({'EXIT', Pid, Reason}, #{shell := Pid} = State) ->
     {stop, exit_reason(Reason), State};
 handle_info({'DOWN', _, process, Pid, Reason}, #{shell := Pid} = State) ->
     {stop, exit_reason(Reason), State};
-handle_info({'EXIT', Pid, _Reason}, #{inner := Pid, shell := Shell} = State) when is_pid(Shell) ->
+%% `lost/1` kills the tree while the shell is still answering. That
+%% exit must not become this process's reason, or the caller dies
+%% before the reply. Intensity is a shutdown, not `killed`.
+handle_info({'EXIT', Pid, killed}, #{inner := Pid, shell := Shell} = State) when is_pid(Shell) ->
     {noreply, State#{inner => undefined}};
 handle_info({'EXIT', Pid, Reason}, #{inner := Pid} = State) ->
     {stop, exit_reason(Reason), State};
@@ -216,6 +210,63 @@ terminate(_Reason, _State) ->
 
 code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
+
+front_init(Opts) ->
+    case user_config(Opts) of
+        {ok, Flags, Children} ->
+            ensure_pids(),
+            case start_inner(Flags) of
+                {ok, Inner} ->
+                    ets:insert(?PIDS, {self(), true}),
+                    {ok, #{
+                        inner => Inner,
+                        shell => undefined,
+                        sup_flags => Flags,
+                        static_children => Children
+                    }};
+                {error, Reason} ->
+                    {stop, Reason}
+            end;
+        ignore ->
+            ignore;
+        {error, Reason} ->
+            {stop, Reason}
+    end.
+
+pure_init(Opts) ->
+    case user_config(Opts) of
+        {ok, Flags, Children} ->
+            ensure_pids(),
+            case start_inner(Flags) of
+                {ok, Inner} ->
+                    ets:insert(?PIDS, {self(), true}),
+                    pure_boot(
+                        Opts#{
+                            tree => Inner,
+                            supervisor => self(),
+                            pure => true,
+                            sup_flags => Flags,
+                            static_children => Children
+                        },
+                        Inner
+                    );
+                {error, Reason} ->
+                    {stop, Reason}
+            end;
+        ignore ->
+            ignore;
+        {error, Reason} ->
+            {stop, Reason}
+    end.
+
+user_config(Opts) ->
+    sql_stream_store_actors_supervisor:init_config(
+        maps:get(module, Opts, undefined),
+        maps:get(args, Opts, #{})
+    ).
+
+start_inner(Flags) ->
+    supervisor:start_link(?MODULE, {flags, Flags}).
 
 %% Shell already applied `{error, already_open}` and quarantine.
 %% `{ok, Pid}` is what `supervisor:start_child/2` returns.

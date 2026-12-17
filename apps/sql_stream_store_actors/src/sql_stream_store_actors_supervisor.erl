@@ -8,6 +8,13 @@
 %% `child_opened` is appended by the child start function. Quarantine
 %% is unchanged.
 %%
+%% The user callback is the normal supervisor callback. `init/1`
+%% returns `{ok, {Flags, ChildSpecs}}`. Flags are strategy, intensity,
+%% and period. The child list is what to open. Those opens are
+%% `child_opened` facts. The directory fold applies them. A shell's
+%% domain seed is the start args, not this return. `handle_event/2`
+%% applies user facts. The user does not reimplement the directory.
+%%
 %% The runtime is boot, claim, append, notify, poison, and the tree.
 %% This process reads handler state, calls the user callback, then
 %% appends. It does not own domain state. It does not own the
@@ -33,6 +40,8 @@
 
 -export([
     start/1,
+    init_config/2,
+    default_flags/0,
     install_directory/1,
     init/1,
     handle_continue/2,
@@ -43,11 +52,27 @@
     code_change/3
 ]).
 
-%% User module. All optional. `actors_pure` implements neither
-%% `handle_call/3` nor `handle_event/2`. Missing `init/1` seeds the
-%% args. The runtime calls it. It is not written. Missing
-%% `handle_call/3` is `{error, bad_command}`.
--callback init(term()) -> {ok, term()} | {error, term()}.
+%% User module. `init/1` is the supervisor callback. Same shape as
+%% `supervisor:init/1`. It is not written. Missing `init/1` is
+%% `one_for_one`, intensity 1, period 5, and no static children.
+%% `handle_call/3` is optional. Missing is `{error, bad_command}`.
+%% A present `handle_call/3` keeps the shell. Its domain seed is the
+%% start args.
+-callback init(term()) ->
+    {ok, {sup_flags(), [child_spec()]}} | ignore.
+-type sup_flags() ::
+    #{
+        strategy => one_for_one | one_for_all | rest_for_one,
+        intensity => non_neg_integer(),
+        period => pos_integer(),
+        auto_shutdown => never | any_significant | all_significant
+    }
+    | {one_for_one | one_for_all | rest_for_one, non_neg_integer(), pos_integer()}.
+-type child_spec() ::
+    {binary(), {module(), term()}}
+    | {binary(), {module(), term()}, permanent | transient | temporary}
+    | {binary(), {module(), atom(), term()}, permanent | transient | temporary, term(), worker | supervisor, term()}
+    | #{id := binary(), start := {module(), term()} | {module(), atom(), term()}}.
 -callback handle_event({binary(), term()}, term()) -> term().
 -callback handle_call(term(), term(), term()) ->
     {reply, term(), [{binary(), term()}]} |
@@ -71,6 +96,8 @@
 
 %% A supervisor with `handle_call/3` keeps this shell. One without
 %% does not. The registered pid is the supervisor either way.
+%% `init/1` runs in that process, not here. Calling it in the caller
+%% would make `self()` the wrong pid.
 -spec start(map()) -> {ok, pid()} | ignore | {error, term()}.
 start(Opts) ->
     case sql_stream_store_actors_runtime:has_call(maps:get(module, Opts, undefined)) of
@@ -81,9 +108,11 @@ start(Opts) ->
     end.
 
 start_with_shell(Opts) ->
-    case sql_stream_store_actors_tree:start_front() of
-        {ok, Sup, Inner} ->
-            start_shell(Opts#{supervisor => Sup, tree => Inner}, Sup);
+    case sql_stream_store_actors_tree:start_front(Opts) of
+        {ok, Sup, Inner, Config} ->
+            start_shell(maps:merge(Opts, Config#{supervisor => Sup, tree => Inner}), Sup);
+        ignore ->
+            ignore;
         {error, Reason} ->
             {error, Reason}
     end.
@@ -115,6 +144,195 @@ stop_front(Sup) ->
         _:_ ->
             ok
     end.
+
+%% OTP defaults. A map may omit a key. `simple_one_for_one` is not a
+%% strategy here: every child has a stream id, and that strategy does
+%% not name one.
+-spec default_flags() -> map().
+default_flags() ->
+    #{strategy => one_for_one, intensity => 1, period => 5}.
+
+%% Called from the supervisor process, once. Not from the caller.
+-spec init_config(module(), term()) ->
+    {ok, map(), [map()]} | ignore | {error, term()}.
+init_config(Module, Args) when is_atom(Module) ->
+    case code:ensure_loaded(Module) of
+        {module, Module} ->
+            read_init(Module, Args);
+        {error, _} ->
+            {error, {start_failed, #{kind => <<"start_failed">>}}}
+    end;
+init_config(_, _) ->
+    {error, {start_failed, #{kind => <<"start_failed">>}}}.
+
+read_init(Module, Args) ->
+    case erlang:function_exported(Module, init, 1) of
+        false ->
+            {ok, default_flags(), []};
+        true ->
+            try Module:init(Args) of
+                ignore ->
+                    ignore;
+                {ok, {Flags, Children}} ->
+                    config(Flags, Children);
+                {error, _} ->
+                    {error, init_failed};
+                _ ->
+                    {error, init_failed}
+            catch
+                _:_ ->
+                    {error, init_failed}
+            end
+    end.
+
+config(Flags, Children) ->
+    case normalize_flags(Flags) of
+        {ok, Flags1} ->
+            case normalize_children(Children) of
+                {ok, Specs} ->
+                    {ok, Flags1, Specs};
+                {error, _} = Error ->
+                    Error
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+normalize_flags({Strategy, Intensity, Period}) ->
+    normalize_flags(#{strategy => Strategy, intensity => Intensity, period => Period});
+normalize_flags({Strategy, Intensity, Period, Auto}) ->
+    normalize_flags(#{
+        strategy => Strategy,
+        intensity => Intensity,
+        period => Period,
+        auto_shutdown => Auto
+    });
+normalize_flags(Flags) when is_map(Flags) ->
+    Strategy = maps:get(strategy, Flags, one_for_one),
+    Intensity = maps:get(intensity, Flags, 1),
+    Period = maps:get(period, Flags, 5),
+    Auto = maps:get(auto_shutdown, Flags, undefined),
+    case flag_error(Flags, Strategy, Intensity, Period, Auto) of
+        ok ->
+            {ok, flag_map(Strategy, Intensity, Period, Auto)};
+        Reason ->
+            {error, {bad_flags, Reason}}
+    end;
+normalize_flags(Other) ->
+    {error, {bad_flags, Other}}.
+
+flag_error(Flags, Strategy, Intensity, Period, Auto) ->
+    case unknown_flag(maps:keys(Flags)) of
+        ok ->
+            flag_values(Strategy, Intensity, Period, Auto);
+        Reason ->
+            Reason
+    end.
+
+unknown_flag([]) ->
+    ok;
+unknown_flag([strategy | Rest]) ->
+    unknown_flag(Rest);
+unknown_flag([intensity | Rest]) ->
+    unknown_flag(Rest);
+unknown_flag([period | Rest]) ->
+    unknown_flag(Rest);
+unknown_flag([auto_shutdown | Rest]) ->
+    unknown_flag(Rest);
+unknown_flag([Key | _]) ->
+    Key.
+
+flag_values(simple_one_for_one, _, _, _) ->
+    simple_one_for_one;
+flag_values(Strategy, _, _, _) when
+    Strategy =/= one_for_one, Strategy =/= one_for_all, Strategy =/= rest_for_one
+->
+    strategy;
+flag_values(_, Intensity, _, _) when not is_integer(Intensity); Intensity < 0 ->
+    intensity;
+flag_values(_, _, Period, _) when not is_integer(Period); Period < 1 ->
+    period;
+flag_values(_, _, _, undefined) ->
+    ok;
+flag_values(_, _, _, never) ->
+    ok;
+flag_values(_, _, _, any_significant) ->
+    ok;
+flag_values(_, _, _, all_significant) ->
+    ok;
+flag_values(_, _, _, _) ->
+    auto_shutdown.
+
+flag_map(Strategy, Intensity, Period, undefined) ->
+    #{strategy => Strategy, intensity => Intensity, period => Period};
+flag_map(Strategy, Intensity, Period, Auto) ->
+    #{strategy => Strategy, intensity => Intensity, period => Period, auto_shutdown => Auto}.
+
+normalize_children(Children) when is_list(Children) ->
+    normalize_children(Children, [], #{});
+normalize_children(_) ->
+    {error, {bad_child_spec, children}}.
+
+normalize_children([], Acc, _Seen) ->
+    {ok, lists:reverse(Acc)};
+normalize_children([Spec | Rest], Acc, Seen) ->
+    case child_spec(Spec) of
+        {ok, #{id := Id} = Normalized} ->
+            case maps:is_key(Id, Seen) of
+                true ->
+                    {error, {bad_child_spec, duplicate_id}};
+                false ->
+                    normalize_children(Rest, [Normalized | Acc], Seen#{Id => true})
+            end;
+        {error, bad_id} ->
+            {error, bad_id};
+        error ->
+            {error, {bad_child_spec, Spec}}
+    end.
+
+child_spec({Id, Start}) ->
+    child_spec(Id, Start, transient);
+child_spec({Id, Start, Restart}) ->
+    child_spec(Id, Start, Restart);
+%% Old OTP tuple. Shutdown, type, and modules are the library's.
+child_spec({Id, Start, Restart, _Shutdown, _Type, _Modules}) ->
+    child_spec(Id, Start, Restart);
+child_spec(#{id := Id, start := Start} = Spec) ->
+    child_spec(Id, Start, maps:get(restart, Spec, transient));
+child_spec(_) ->
+    error.
+
+child_spec(Id, Start, Restart) ->
+    case sql_stream_store_actors_id:validate(Id) of
+        ok ->
+            case {start_mfa(Start), restart_type(Restart)} of
+                {{ok, Module, Args}, {ok, Restart}} ->
+                    {ok, #{id => Id, module => Module, args => Args, restart => Restart}};
+                _ ->
+                    error
+            end;
+        {error, bad_id} ->
+            {error, bad_id}
+    end.
+
+%% `{Module, Args}` is the actor form. `{Module, Function, Args}` is
+%% the OTP MFA. The function is not called. The library starts the
+%% child. `Args` is the term `init/1` receives.
+start_mfa({Module, Args}) when is_atom(Module) ->
+    {ok, Module, Args};
+start_mfa({Module, Function, Args}) when is_atom(Module), is_atom(Function) ->
+    {ok, Module, Args};
+start_mfa(_) ->
+    error.
+
+restart_type(permanent) ->
+    {ok, permanent};
+restart_type(transient) ->
+    {ok, transient};
+restart_type(temporary) ->
+    {ok, temporary};
+restart_type(_) ->
+    error.
 
 %% Adds the directory handler. Seed `#{}. The runtime calls this after
 %% the manager starts. A second call does not add another handler.

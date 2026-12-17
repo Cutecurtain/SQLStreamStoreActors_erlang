@@ -11,4 +11,4 @@
 -export([init/1]).
 
 init(_Args) ->
-    {ok, []}.
+    {ok, {#{strategy => one_for_one, intensity => 10, period => 60}, []}}.

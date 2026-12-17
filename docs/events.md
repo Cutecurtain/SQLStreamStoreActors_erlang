@@ -36,13 +36,13 @@ Notify never runs before a successful append. A crash between append and notify 
 
 `sql_stream_store_actors:start_link/1` reads the `behaviour` attribute, and `behavior` the same way. One of the three below. Two is `start_failed`. The public functions stay on `sql_stream_store_actors`. Callers do not name the shell.
 
-One `start_supervised`. It picks the shell, links only after success, and waits for the continue. A supervisor with no `handle_call/3` returns the supervisor pid from that same function. Its claim and directory fold finish in `init`, before `sync`. A failed `init` does not exit the caller. Do not copy that path into each shell. The tree child spec starts through that function. `sql_stream_store_actors_tree` stays a `one_for_one` supervisor. Quarantined children stay out of it.
+One `start_supervised`. It picks the shell, links only after success, and waits for the continue. A supervisor with no `handle_call/3` returns the supervisor pid from that same function. Its claim and directory fold finish in `init`, before `sync`. A failed `init` does not exit the caller. Do not copy that path into each shell. The tree child spec starts through that function. `sql_stream_store_actors_tree` uses the flags from the user `init/1`. A missing `init/1` is `one_for_one`, intensity 1, period 5. `simple_one_for_one` is rejected. Quarantined children stay out of it.
 
 `sql_stream_store_actors_server` stops being the process module. The boot, claim, append, poison, and tree calls move to a runtime the shells share. Do not leave the old `gen_server` startable.
 
 ## Behaviours
 
-`init/1` is the seed. It is not written. A restart calls `init/1` again, then notifies. It does not pass the old domain in. Missing `init/1` seeds the handler with the args, as today.
+`init/1` is the seed for an edge. It is not written. A restart calls `init/1` again, then notifies. It does not pass the old domain in. Missing `init/1` seeds the handler with the args, as today. A supervisor `init/1` is the flags and the child list, not that seed.
 
 `handle_event(Event, State) -> State`. `Event` is `{Type, Body}`. `Type` is a binary. `Body` is the decoded JSON term. This is the only writer of that handler's state.
 
@@ -92,7 +92,9 @@ A supervisor with a shell installs its own supervised handler. That handler is t
 
 `handle_event/2` on the user module is optional. Missing means user events do not change domain state. A present function that raises is `fold_failed`. The directory handler ignores user types. The user handler does not see directory types or lease types.
 
-`handle_call/3`, `handle_cast/2`, `handle_info/2` are the gen_server shapes above. Optional. A supervisor with no `handle_call/3` has no shell. `actors_pure` implements neither `handle_call/3` nor `handle_event/2`. A supervisor that still has `handle_call/3` stays a gen_server shell beside the supervisor. Do not invent a second process to put those callbacks on the supervisor pid.
+`init/1` returns `{ok, {Flags, ChildSpecs}}` or `ignore`. Same shape as `supervisor`. It is not written. Flags are strategy, intensity, and period. `one_for_all` and `rest_for_one` restart only children the directory opened. `simple_one_for_one` is `{error, {bad_flags, simple_one_for_one}}` and writes nothing. A child spec is `{Id, {Module, Args}}`, that plus `permanent | transient | temporary`, or `#{id => Id, start => {Module, Args}}`. `restart` defaults to `transient`. The library sets `shutdown` and `type`. Static children are opened after the claim. An already open child is not appended again. A closed static child is opened again. The directory fold is the apply function. The user does not reimplement it.
+
+`handle_call/3`, `handle_cast/2`, `handle_info/2` are the gen_server shapes above. Optional. A supervisor with no `handle_call/3` has no shell. `actors_pure` implements neither `handle_call/3` nor `handle_event/2`. A supervisor that still has `handle_call/3` stays a gen_server shell beside the supervisor. The domain seed is the start args. `init/1` is not that seed. Do not invent a second process to put those callbacks on the supervisor pid.
 
 `open_child/4` and `close_child/2` stay API calls. They append the directory events. They are not callbacks. On a supervisor stream those four types are reserved. A command cannot emit them. On an edge they are ordinary names if a caller emits them. An edge has no directory handler.
 

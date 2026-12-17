@@ -63,7 +63,11 @@
     state_read_from_zero_directory_from_cursor/1,
     forced_cursor_past_open_skips_child/1,
     source_does_not_call_strong_rand/1,
-    application_spec_has_no_crypto_or_dialect/1
+    application_spec_has_no_crypto_or_dialect/1,
+    static_children_open_once/1,
+    one_for_all_restarts_the_sibling/1,
+    one_for_one_leaves_the_sibling/1,
+    simple_one_for_one_writes_nothing/1
 ]).
 
 all() ->
@@ -115,7 +119,11 @@ all() ->
         state_read_from_zero_directory_from_cursor,
         forced_cursor_past_open_skips_child,
         source_does_not_call_strong_rand,
-        application_spec_has_no_crypto_or_dialect
+        application_spec_has_no_crypto_or_dialect,
+        static_children_open_once,
+        one_for_all_restarts_the_sibling,
+        one_for_one_leaves_the_sibling,
+        simple_one_for_one_writes_nothing
     ].
 
 init_per_testcase(_Case, Config) ->
@@ -887,6 +895,87 @@ application_spec_has_no_crypto_or_dialect(Config) ->
     false = lists:member(sql_stream_store_actors_postgres, Apps),
     false = lists:member(sql_stream_store_postgres, Apps),
     false = lists:member(sql_stream_store_in_memory, Apps).
+
+static_children_open_once(Config) ->
+    World = world(Config),
+    Store = store(World),
+    Id = <<"static-sup">>,
+    Child = <<"static-1">>,
+    {ok, Sup} = actors_ct:start(World, #{
+        id => Id,
+        module => actors_flags,
+        args => #{
+            flags => #{strategy => one_for_one, intensity => 3, period => 10},
+            children => [{Child, {actors_edge, #{}}}]
+        }
+    }),
+    true = is_pid(global:whereis_name(Child)),
+    [{Child, Pid, worker, _}] = supervisor:which_children(Sup),
+    true = is_pid(Pid),
+    1 = actors_ct:count_type(Store, Id, <<"child_opened">>),
+    actors_ct:kill(Sup),
+    actors_ct:wait_name(Id),
+    {ok, Sup2} = actors_ct:start(World, #{
+        id => Id,
+        module => actors_flags,
+        args => #{
+            flags => #{strategy => one_for_one, intensity => 3, period => 10},
+            children => [{Child, {actors_edge, #{}}}]
+        }
+    }),
+    true = is_pid(Sup2),
+    true = is_pid(global:whereis_name(Child)),
+    1 = actors_ct:count_type(Store, Id, <<"child_opened">>).
+
+one_for_all_restarts_the_sibling(Config) ->
+    World = world(Config),
+    {A, B} = strategy_pair(World, <<"all-sup">>, one_for_all, <<"all-a">>, <<"all-b">>),
+    exit(A, kill),
+    true = actors_ct:wait(fun() -> replaced(A, <<"all-a">>) andalso replaced(B, <<"all-b">>) end).
+
+one_for_one_leaves_the_sibling(Config) ->
+    World = world(Config),
+    {A, B} = strategy_pair(World, <<"one-sup">>, one_for_one, <<"one-a">>, <<"one-b">>),
+    exit(A, kill),
+    true = actors_ct:wait(fun() -> replaced(A, <<"one-a">>) end),
+    B = global:whereis_name(<<"one-b">>).
+
+simple_one_for_one_writes_nothing(Config) ->
+    World = world(Config),
+    Store = store(World),
+    Id = <<"simple-sup">>,
+    {error, {bad_flags, simple_one_for_one}} = actors_ct:start(World, #{
+        id => Id,
+        module => actors_flags,
+        args => #{flags => #{strategy => simple_one_for_one, intensity => 1, period => 5}}
+    }),
+    [] = actors_ct:messages(Store, Id).
+
+strategy_pair(World, SupId, Strategy, AId, BId) ->
+    {ok, _} = actors_ct:start(World, #{
+        id => SupId,
+        module => actors_flags,
+        args => #{
+            flags => #{strategy => Strategy, intensity => 5, period => 60},
+            children => [
+                {AId, {actors_edge, #{}}},
+                {BId, {actors_edge, #{}}}
+            ]
+        }
+    }),
+    A = global:whereis_name(AId),
+    B = global:whereis_name(BId),
+    true = is_pid(A),
+    true = is_pid(B),
+    {A, B}.
+
+replaced(Old, Id) ->
+    case global:whereis_name(Id) of
+        Pid when is_pid(Pid), Pid =/= Old ->
+            is_process_alive(Pid);
+        _ ->
+            false
+    end.
 
 world(Config) ->
     ?config(world, Config).
