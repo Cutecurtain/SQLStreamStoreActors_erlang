@@ -16,6 +16,8 @@ init(_) ->
 
 handle_event({_, #{<<"poison">> := true}}, _) ->
     error(poison);
+handle_event({<<"upgraded">>, #{<<"n">> := N}}, _) ->
+    {upgraded, N};
 handle_event({_, #{<<"n">> := N}}, _) ->
     N;
 handle_event({_, _}, State) ->
@@ -31,8 +33,8 @@ handle_call(block, _From, N) ->
             {reply, N, [{<<"n">>, #{<<"n">> => N}}]}
     end.
 
-%% Live state only. Not written. A restart still replays `handle_event/2`.
+%% A fact, or none. `handle_event/2` applies it. Not a new state.
 code_change(_Old, N, test_upgrade) ->
-    {ok, {upgraded, N}};
-code_change(_Old, State, _Extra) ->
-    {ok, State}.
+    {ok, [{<<"upgraded">>, #{<<"n">> => N}}]};
+code_change(_Old, _State, _Extra) ->
+    {ok, []}.

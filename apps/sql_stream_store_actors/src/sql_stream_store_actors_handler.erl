@@ -42,11 +42,11 @@ handle_event(Message, Handler) ->
 handle_call(state, #{state := State} = Handler) ->
     {ok, State, Handler};
 handle_call({code_change, OldVsn, Extra}, Handler) ->
-    case change(OldVsn, Handler, Extra) of
-        {ok, Handler1} ->
-            {ok, ok, Handler1};
+    case change_events(OldVsn, Handler, Extra) of
+        {ok, Events} ->
+            %% State stays. The shell appends. `handle_event/2` applies.
+            {ok, {ok, Events}, Handler};
         {error, Reason} ->
-            %% Leave this handler. The shell returns the error.
             {ok, {error, Reason}, Handler}
     end;
 handle_call(_Request, Handler) ->
@@ -58,9 +58,10 @@ handle_info(_Info, Handler) ->
 terminate(_Arg, _Handler) ->
     ok.
 
-%% Direct upgrade of this wrapper. Same user callback as the shell path.
-code_change(OldVsn, Handler, Extra) ->
-    change(OldVsn, Handler, Extra).
+%% Direct upgrade of this wrapper. It has no store, so it does not
+%% ask the user for facts. The shell does.
+code_change(_OldVsn, Handler, _Extra) ->
+    {ok, Handler}.
 
 apply_message(#stream_message{type = Type} = Message, #{drop := Drop} = Handler) ->
     case lists:member(Type, Drop) of
@@ -89,16 +90,14 @@ deliver(#stream_message{type = Type, json_data = Json} = Message, #{module := Mo
             end
     end.
 
-%% `gen_statem` is `/4` and returns `{ok, Name, Data}`. The other
-%% behaviours are `/3`. A module with neither leaves its seed.
-change(OldVsn, #{module := Module, state := State} = Handler, Extra) ->
-    case change_user(Module, OldVsn, State, Extra) of
-        {ok, State1} ->
-            {ok, Handler#{state => State1}};
-        skip ->
-            {ok, Handler};
-        {error, Reason} ->
-            {error, Reason}
+%% `gen_statem` is `/4`. The other behaviours are `/3`. A module
+%% with neither returns no facts. Library Extra is not the user's.
+change_events(OldVsn, #{module := Module, state := State}, Extra) ->
+    case sql_stream_store_actors_runtime:library_upgrade(Extra) of
+        true ->
+            {ok, []};
+        false ->
+            change_user(Module, OldVsn, State, Extra)
     end.
 
 change_user(Module, OldVsn, {Name, Data} = State, Extra) ->
@@ -114,11 +113,11 @@ change_user(Module, OldVsn, State, Extra) ->
 change_statem(Module, OldVsn, Name, Data, Extra) ->
     case exported(Module, code_change, 4) of
         false ->
-            skip;
+            {ok, []};
         true ->
             try Module:code_change(OldVsn, Name, Data, Extra) of
-                {ok, Name1, Data1} ->
-                    {ok, {Name1, Data1}};
+                {ok, Events} ->
+                    events(Events);
                 {error, Reason} ->
                     {error, Reason};
                 _Other ->
@@ -132,11 +131,11 @@ change_statem(Module, OldVsn, Name, Data, Extra) ->
 change_server(Module, OldVsn, State, Extra) ->
     case exported(Module, code_change, 3) of
         false ->
-            skip;
+            {ok, []};
         true ->
             try Module:code_change(OldVsn, State, Extra) of
-                {ok, State1} ->
-                    {ok, State1};
+                {ok, Events} ->
+                    events(Events);
                 {error, Reason} ->
                     {error, Reason};
                 _Other ->
@@ -146,6 +145,21 @@ change_server(Module, OldVsn, State, Extra) ->
                     {error, Reason}
             end
     end.
+
+events(Events) ->
+    case event_list(Events) of
+        true ->
+            {ok, Events};
+        false ->
+            {error, bad_return}
+    end.
+
+event_list([]) ->
+    true;
+event_list([{Type, _Body} | Rest]) when is_binary(Type) ->
+    event_list(Rest);
+event_list(_) ->
+    false.
 
 statem_callback(Module) ->
     case code:ensure_loaded(Module) of

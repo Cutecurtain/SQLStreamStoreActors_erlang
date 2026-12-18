@@ -201,6 +201,9 @@ handle_info(_Info, State) ->
 
 terminate(_Reason, #{inner := Inner, shell := Shell}) ->
     unregister_held(),
+    %% The shell's terminate may not run on kill.
+    unregister_front(self()),
+    unregister_front(Shell),
     stop_inner(Inner),
     stop_shell(Shell),
     _ = ets:delete(?PIDS, self()),
@@ -208,8 +211,91 @@ terminate(_Reason, #{inner := Inner, shell := Shell}) ->
 terminate(_Reason, _State) ->
     ok.
 
+%% Inner supervisor state is not a map. A front with a shell must
+%% change that shell through sys. `gen_server:call` does not refresh
+%% the cached callback fun.
+code_change(_OldVsn, State, _Extra) when not is_map(State) ->
+    {ok, State};
+code_change(OldVsn, #{shell := Shell} = State, Extra) when is_pid(Shell) ->
+    case forward_code_change(Shell, OldVsn, Extra) of
+        ok ->
+            {ok, State};
+        {error, Reason} ->
+            {error, Reason}
+    end;
 code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
+
+%% If the release handler already suspended the shell, do not resume it.
+%% Resuming early makes the handler's later change_code fail.
+forward_code_change(Shell, OldVsn, Extra) ->
+    try
+        case shell_suspended(Shell) of
+            true ->
+                change_shell(Shell, OldVsn, Extra);
+            false ->
+                sys:suspend(Shell, infinity),
+                try change_shell(Shell, OldVsn, Extra)
+                after
+                    resume_shell(Shell)
+                end
+        end
+    catch
+        _:Reason ->
+            {error, Reason}
+    end.
+
+shell_suspended(Shell) ->
+    case sys:get_status(Shell, infinity) of
+        {status, _, {module, _}, [_, suspended | _]} ->
+            true;
+        {status, _, {module, _}, [_, running | _]} ->
+            false
+    end.
+
+change_shell(Shell, OldVsn, Extra) ->
+    case sys:change_code(
+        Shell, sql_stream_store_actors_supervisor, OldVsn, Extra, infinity
+    ) of
+        ok ->
+            ok;
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+resume_shell(Shell) ->
+    try sys:resume(Shell, infinity) of
+        _ ->
+            ok
+    catch
+        _:_ ->
+            ok
+    end.
+
+%% Overwrites a pure-boot registration of this pid as a supervisor shell.
+register_front() ->
+    try sql_stream_store_actors_upgrade:register(self(), [
+        sql_stream_store_actors_tree,
+        sql_stream_store_actors_supervisor,
+        sql_stream_store_actors
+    ]) of
+        _ ->
+            ok
+    catch
+        _:_ ->
+            ok
+    end.
+
+unregister_front(Pid) when is_pid(Pid) ->
+    try sql_stream_store_actors_upgrade:unregister(Pid) of
+        _ ->
+            ok
+    catch
+        _:_ ->
+            ok
+    end;
+unregister_front(_) ->
+    ok.
 
 front_init(Opts) ->
     case user_config(Opts) of
@@ -218,6 +304,7 @@ front_init(Opts) ->
             case start_inner(Flags) of
                 {ok, Inner} ->
                     ets:insert(?PIDS, {self(), true}),
+                    register_front(),
                     {ok, #{
                         inner => Inner,
                         shell => undefined,
@@ -276,6 +363,8 @@ pure_boot(Opts, Inner) ->
     case sql_stream_store_actors_runtime:boot(Opts) of
         {ok, State} ->
             State1 = release_quiet(State),
+            %% Boot registered this pid as a supervisor shell.
+            register_front(),
             {ok, State1#{inner => Inner, shell => undefined, pure => true}};
         {stop, Reason} ->
             ets:delete(?PIDS, self()),

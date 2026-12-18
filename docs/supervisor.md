@@ -35,7 +35,7 @@ The tree is already a normal supervisor. The process you call is a gen_server be
 
 **`directory/1` reads a gen_event handler today.** A supervisor process has nowhere to put that handler. `directory/1` folds the stream with the same function. A cache is allowed. A second set of rules is not. `which_children/1` remains the OTP call.
 
-**The child spec is fixed as `worker`, shutdown 5000, modules the shell.** A nested supervisor is then a lie to OTP. If the child behaviour is a supervisor, `type` is `supervisor` and `shutdown` is `infinity`. Other children stay `transient` workers, shutdown 5000. `modules` stays the shell. That is what code change needs.
+**The child spec is `worker`, shutdown 5000, unless the child behaviour is a supervisor.** Then `type` is `supervisor` and `shutdown` is `infinity`. Other children stay `transient` workers, shutdown 5000. `modules` is the shell and the user module. A supervisor child also lists `sql_stream_store_actors_tree`. That is what a patch upgrade needs. The shell stays in the list. The side shell is not a child. The application supervisor's upgrade process lists it, so a purge of the shell module suspends it first.
 
 **Registration.** Keep `{global, Id}` with the stream id. Do not make the name an atom. Callers use the pid or `{via, global, Id}`.
 

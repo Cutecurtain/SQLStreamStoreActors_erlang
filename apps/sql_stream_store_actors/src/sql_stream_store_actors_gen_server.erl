@@ -38,9 +38,11 @@
 -callback handle_cast(term(), term()) -> {noreply, [{binary(), term()}]}.
 -callback handle_info(term(), term()) -> {noreply, [{binary(), term()}]}.
 -callback terminate(term(), term()) -> term().
-%% Live handler state only. Not written. A restart still replays
-%% through `handle_event/2`. Missing leaves the live state unchanged.
--callback code_change(term(), term(), term()) -> {ok, term()} | {error, term()}.
+%% Facts, or none. An empty list writes nothing. A list is appended,
+%% then `handle_event/2` applies it. This does not return the next
+%% state. Missing writes nothing. `{error, Reason}` writes nothing.
+-callback code_change(term(), term(), term()) ->
+    {ok, [{binary(), term()}]} | {error, term()}.
 
 -optional_callbacks([
     init/1,
@@ -95,6 +97,9 @@ handle_cast(Msg, State) ->
 %% A handler exit is never delivered to the user.
 handle_info({gen_event_EXIT, _, Reason}, State) ->
     sql_stream_store_actors_runtime:on_handler_exit(Reason, State);
+%% `code_change` cannot stop. This runs after resume.
+handle_info({sql_stream_store_actors, stop, Reason}, State) ->
+    {stop, Reason, State};
 handle_info(Info, State) ->
     callback_async(handle_info, Info, State).
 
@@ -102,13 +107,17 @@ terminate(Reason, State) ->
     user_terminate(Reason, State),
     sql_stream_store_actors_runtime:terminate(State).
 
-%% The shell map is not the domain. Upgrade every user handler.
+%% Library Extra only refreshes the cached callback. It is not the
+%% user's, and it writes nothing. Otherwise the user returns facts.
+%% `handle_event/2` applies them. The shell map is not the domain.
 code_change(OldVsn, State, Extra) ->
-    case sql_stream_store_actors_runtime:code_change(State, OldVsn, Extra) of
-        ok ->
+    case sql_stream_store_actors_runtime:library_upgrade(Extra) of
+        true ->
             {ok, State};
-        {error, Reason} ->
-            {error, Reason}
+        false ->
+            sql_stream_store_actors_runtime:finish_code_change(
+                sql_stream_store_actors_runtime:code_change(State, OldVsn, Extra)
+            )
     end.
 
 %% In this process. The callback does not reply and does not return a

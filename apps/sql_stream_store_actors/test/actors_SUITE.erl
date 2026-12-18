@@ -32,8 +32,12 @@
     other_tail_types_are_not_closed/1,
     shredded_tail_does_not_start/1,
     restart_folds_without_new_state/1,
-    code_change_updates_live_state_not_the_stream/1,
+    code_change_fact_is_applied_and_replayed/1,
     code_change_updates_statem_name/1,
+    patch_upgrade_does_not_call_user_code_change/1,
+    supervisor_code_change_writes_nothing/1,
+    patch_modules_include_tree_shell_and_user/1,
+    patch_appup_names_every_module/1,
     command_lost_if_killed_before_append/1,
     two_appends_one_wins_loser_unregisters/1,
     open_then_kill_before_child_starts/1,
@@ -88,8 +92,12 @@ all() ->
         other_tail_types_are_not_closed,
         shredded_tail_does_not_start,
         restart_folds_without_new_state,
-        code_change_updates_live_state_not_the_stream,
+        code_change_fact_is_applied_and_replayed,
         code_change_updates_statem_name,
+        patch_upgrade_does_not_call_user_code_change,
+        supervisor_code_change_writes_nothing,
+        patch_modules_include_tree_shell_and_user,
+        patch_appup_names_every_module,
         command_lost_if_killed_before_append,
         two_appends_one_wins_loser_unregisters,
         open_then_kill_before_child_starts,
@@ -348,8 +356,9 @@ shredded_tail_does_not_start(Config) ->
     Forwards = actor_forwards(Store, <<"shred">>),
     [] = Forwards.
 
-code_change_updates_live_state_not_the_stream(Config) ->
+code_change_fact_is_applied_and_replayed(Config) ->
     World = world(Config),
+    Store = store(World),
     Id = <<"upgrade">>,
     {ok, Pid} = actors_ct:start(World, Id, actors_edge),
     ok = sql_stream_store_actors:command(Pid, {add, 2}),
@@ -357,10 +366,15 @@ code_change_updates_live_state_not_the_stream(Config) ->
     ok = sys:change_code(Pid, sql_stream_store_actors_gen_server, v1, test_upgrade),
     ok = sys:resume(Pid),
     {upgraded, 2} = sql_stream_store_actors:fold(Pid),
+    1 = actors_ct:count_type(Store, Id, <<"upgraded">>),
+    ok = sys:suspend(Pid),
+    ok = sys:change_code(Pid, sql_stream_store_actors_gen_server, v1, no_event),
+    ok = sys:resume(Pid),
+    1 = actors_ct:count_type(Store, Id, <<"upgraded">>),
     actors_ct:kill(Pid),
     actors_ct:wait_name(Id),
     {ok, Pid2} = actors_ct:start(World, Id, actors_edge),
-    2 = sql_stream_store_actors:command(Pid2, get).
+    {upgraded, 2} = sql_stream_store_actors:command(Pid2, get).
 
 code_change_updates_statem_name(Config) ->
     World = world(Config),
@@ -370,7 +384,114 @@ code_change_updates_statem_name(Config) ->
     ok = sys:suspend(Pid),
     ok = sys:change_code(Pid, sql_stream_store_actors_gen_statem, v1, test_upgrade),
     ok = sys:resume(Pid),
-    {moved, {upgraded, 4}} = sql_stream_store_actors:fold(Pid).
+    {moved, {upgraded, 4}} = sql_stream_store_actors:fold(Pid),
+    1 = actors_ct:count_type(store(World), <<"statem-up">>, <<"upgraded">>),
+    actors_ct:kill(Pid),
+    actors_ct:wait_name(<<"statem-up">>),
+    {ok, Pid2} = actors_ct:start(World, <<"statem-up">>, actors_statem),
+    {moved, {upgraded, 4}} = sql_stream_store_actors:fold(Pid2).
+
+%% The same order as a relup: suspend, change_code, resume. A user
+%% `code_change` that rejects the library Extra must not run.
+patch_upgrade_does_not_call_user_code_change(Config) ->
+    World = world(Config),
+    {ok, Edge} = actors_ct:start(World, <<"patch-edge">>, actors_upgrade),
+    {ok, Statem} = actors_ct:start(World, <<"patch-statem">>, actors_upgrade_statem),
+    {ok, Sup} = actors_ct:start(World, <<"patch-sup">>, actors_upgrade_sup),
+    ok = sql_stream_store_actors:command(Edge, {add, 2}),
+    ok = sql_stream_store_actors:command(Statem, {add, 4}),
+    ok = sql_stream_store_actors:command(Sup, {add, 3}),
+    ok = patch_upgrade(),
+    2 = sql_stream_store_actors:command(Edge, get),
+    4 = sql_stream_store_actors:command(Statem, get),
+    3 = sql_stream_store_actors:command(Sup, get),
+    {idle, 4} = sql_stream_store_actors:fold(Statem),
+    true = is_process_alive(Edge),
+    true = is_process_alive(Statem),
+    true = is_process_alive(Sup).
+
+%% The user exports `code_change/3` and it would fail. It is not called.
+%% The directory is not a user log.
+supervisor_code_change_writes_nothing(Config) ->
+    World = world(Config),
+    Store = store(World),
+    Id = <<"patch-forward">>,
+    {ok, Sup} = actors_ct:start(World, Id, actors_upgrade_sup),
+    ok = sql_stream_store_actors:command(Sup, {add, 6}),
+    Before = actors_ct:count_type(Store, Id, <<"n">>),
+    ok = sys:suspend(Sup),
+    ok = sys:change_code(Sup, sql_stream_store_actors_tree, v1, test_upgrade),
+    ok = sys:resume(Sup),
+    6 = sql_stream_store_actors:command(Sup, get),
+    Before = actors_ct:count_type(Store, Id, <<"n">>),
+    0 = actors_ct:count_type(Store, Id, <<"upgraded">>).
+
+patch_modules_include_tree_shell_and_user(Config) ->
+    World = world(Config),
+    {ok, Sup} = actors_ct:start(World, <<"patch-mods">>, actors_pure),
+    {ok, ShellSup} = actors_ct:start(World, <<"patch-mods-shell">>, actors_upgrade_sup),
+    ok = sql_stream_store_actors:open_child(Sup, <<"patch-mods-edge">>, actors_edge, #{}),
+    ok = sql_stream_store_actors:open_child(Sup, <<"patch-mods-sup">>, actors_pure, #{}),
+    Children = supervisor:which_children(Sup),
+    {_, EdgePid, worker, EdgeMods} = lists:keyfind(<<"patch-mods-edge">>, 1, Children),
+    true = is_pid(EdgePid),
+    true = lists:member(sql_stream_store_actors_gen_server, EdgeMods),
+    true = lists:member(actors_edge, EdgeMods),
+    {_, _, supervisor, SupMods} = lists:keyfind(<<"patch-mods-sup">>, 1, Children),
+    true = lists:member(sql_stream_store_actors_tree, SupMods),
+    true = lists:member(sql_stream_store_actors_supervisor, SupMods),
+    true = lists:member(actors_pure, SupMods),
+    Listed = supervisor:which_children(sql_stream_store_actors_upgrade),
+    Shells = [
+        Pid
+        || {_, Pid, worker, Mods} <- Listed,
+           Mods =:= [sql_stream_store_actors_supervisor],
+           is_pid(Pid)
+    ],
+    true = Shells =/= [],
+    Fronts = [
+        Pid
+        || {_, Pid, worker, Mods} <- Listed,
+           lists:member(sql_stream_store_actors_tree, Mods),
+           is_pid(Pid)
+    ],
+    true = lists:member(Sup, Fronts),
+    true = lists:member(ShellSup, Fronts),
+    Edges = [
+        Pid
+        || {_, Pid, worker, Mods} <- Listed,
+           lists:member(sql_stream_store_actors_gen_server, Mods),
+           is_pid(Pid)
+    ],
+    true = lists:member(EdgePid, Edges).
+
+patch_appup_names_every_module(Config) ->
+    _ = ?config(world, Config),
+    {ok, Names} = file:list_dir(src_dir()),
+    Mods = lists:sort([
+        list_to_atom(filename:rootname(Name))
+        || Name <- Names,
+           filename:extension(Name) =:= ".erl"
+    ]),
+    Instructions = sql_stream_store_actors_appup:upgrade(),
+    Instructions = sql_stream_store_actors_appup:downgrade(),
+    Extra = sql_stream_store_actors_runtime:library_extra(),
+    Named = lists:sort([instruction_mod(Instruction) || Instruction <- Instructions]),
+    Mods = Named,
+    Updated = [
+        sql_stream_store_actors,
+        sql_stream_store_actors_gen_server,
+        sql_stream_store_actors_gen_statem,
+        sql_stream_store_actors_supervisor,
+        sql_stream_store_actors_tree,
+        sql_stream_store_actors_handler,
+        sql_stream_store_actors_directory,
+        sql_stream_store_actors_upgrade
+    ],
+    lists:foreach(fun(Mod) ->
+        {update, Mod, {advanced, Extra}, soft_purge, soft_purge, []} =
+            lists:keyfind(Mod, 2, Instructions)
+    end, Updated).
 
 restart_folds_without_new_state(Config) ->
     World = world(Config),
@@ -1025,6 +1146,52 @@ actor_forwards(Store, Id) ->
         Call || {read_stream_forwards, StreamId, _, Count, _} = Call <- actors_trace:calls(Store),
         StreamId =:= Id, Count =/= 1000
     ].
+
+%% Suspend, then change_code, then resume. Same order as a relup.
+%% Only pids the release handler would see.
+patch_upgrade() ->
+    Extra = sql_stream_store_actors_runtime:library_extra(),
+    Updates = [
+        Mod
+        || {update, Mod, {advanced, Ex}, soft_purge, soft_purge, []} <-
+               sql_stream_store_actors_appup:upgrade(),
+           Ex =:= Extra
+    ],
+    Entries = upgrade_entries(),
+    Pids = [Pid || {_, Pid, _, _} <- Entries, is_pid(Pid)],
+    lists:foreach(fun(Pid) -> ok = sys:suspend(Pid) end, Pids),
+    try
+        lists:foreach(fun(Mod) ->
+            lists:foreach(fun({_, Pid, _, Mods}) ->
+                case is_pid(Pid) andalso lists:member(Mod, Mods) of
+                    true ->
+                        ok = sys:change_code(Pid, Mod, v1, Extra, infinity);
+                    false ->
+                        ok
+                end
+            end, Entries)
+        end, Updates)
+    after
+        lists:foreach(fun(Pid) ->
+            try sys:resume(Pid) of
+                _ ->
+                    ok
+            catch
+                _:_ ->
+                    ok
+            end
+        end, Pids)
+    end.
+
+upgrade_entries() ->
+    Listed = supervisor:which_children(sql_stream_store_actors_upgrade),
+    Reg = whereis(sql_stream_store_actors_upgrade),
+    [{Reg, Reg, supervisor, [sql_stream_store_actors_upgrade]} | Listed].
+
+instruction_mod({update, Mod, _, _, _, _}) ->
+    Mod;
+instruction_mod({load_module, Mod, _, _, _}) ->
+    Mod.
 
 src_dir() ->
     Lib = code:lib_dir(sql_stream_store_actors),

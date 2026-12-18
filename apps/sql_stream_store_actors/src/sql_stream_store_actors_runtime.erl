@@ -69,6 +69,9 @@
     child_spec/2,
     callback_shell/1,
     code_change/3,
+    finish_code_change/1,
+    library_extra/0,
+    library_upgrade/1,
     open_child_start/1,
     has_call/1
 ]).
@@ -156,6 +159,7 @@ on_handler_exit(Reason, State) ->
 terminate(State) ->
     stop_tree(State),
     unregister_name(State),
+    unregister_running(State),
     stop_manager(State),
     ok.
 
@@ -211,12 +215,24 @@ child_spec(Id, Opts) ->
     Module = maps:get(module, Opts, undefined),
     case callback_shell(Module) of
         {ok, sql_stream_store_actors_supervisor} ->
-            child_spec(Id, Opts, [sql_stream_store_actors_supervisor], supervisor, infinity);
+            child_spec(Id, Opts, supervisor_modules(Module), supervisor, infinity);
         {ok, Shell} ->
-            child_spec(Id, Opts, [Shell], worker, 5000);
+            child_spec(Id, Opts, shell_modules(Shell, Module), worker, 5000);
         {error, start_failed} ->
             child_spec(Id, Opts, [sql_stream_store_actors], worker, 5000)
     end.
+
+%% Tree so a patch of that module suspends the front. The user module
+%% so the user's appup finds this process. The shell stays in the list.
+supervisor_modules(Module) when is_atom(Module) ->
+    [sql_stream_store_actors_tree, sql_stream_store_actors_supervisor, Module];
+supervisor_modules(_) ->
+    [sql_stream_store_actors_tree, sql_stream_store_actors_supervisor].
+
+shell_modules(Shell, Module) when is_atom(Module) ->
+    [Shell, Module];
+shell_modules(Shell, _) ->
+    [Shell].
 
 child_spec(Id, Opts, Modules, Type, Shutdown) ->
     #{
@@ -228,15 +244,56 @@ child_spec(Id, Opts, Modules, Type, Shutdown) ->
         modules => Modules
     }.
 
-%% Live user handlers only. Not written. The directory handler is not
-%% a user callback. A missing `code_change` leaves that handler. A
-%% failure does not roll back handlers already changed.
--spec code_change(map(), term(), term()) -> ok | {error, term()}.
-code_change(#{manager := Manager}, OldVsn, Extra) when is_pid(Manager) ->
+%% Patch appup Extra. Not a user `code_change` argument.
+-spec library_extra() -> {sql_stream_store_actors, upgrade}.
+library_extra() ->
+    {sql_stream_store_actors, upgrade}.
+
+-spec library_upgrade(term()) -> boolean().
+library_upgrade({sql_stream_store_actors, upgrade}) ->
+    true;
+library_upgrade(_) ->
+    false.
+
+%% Facts from user handlers, then the same append as a command.
+%% An empty list writes nothing. A handler error writes nothing.
+%% The directory handler is not a user callback. A library Extra
+%% does not reach this function.
+-spec code_change(map(), term(), term()) ->
+    {ok, map()} | {error, term()} | {stop, term(), map()} | {stop, normal, term(), map()}.
+code_change(#{manager := Manager} = State, OldVsn, Extra) when is_pid(Manager) ->
     Ids = user_handler_ids(gen_event:which_handlers(Manager)),
-    change_handlers(Manager, Ids, OldVsn, Extra);
-code_change(_State, _OldVsn, _Extra) ->
-    ok.
+    case change_handlers(Manager, Ids, OldVsn, Extra, []) of
+        {ok, []} ->
+            {ok, State};
+        {ok, Events} ->
+            case event_list(Events) of
+                true ->
+                    append_facts(State, Events);
+                false ->
+                    {error, bad_return}
+            end;
+        {error, Reason} ->
+            {error, Reason}
+    end;
+code_change(State, _OldVsn, _Extra) ->
+    {ok, State}.
+
+%% `code_change` cannot stop the process. The message runs after resume.
+-spec finish_code_change(
+    {ok, map()} | {error, term()} | {stop, term(), map()} | {stop, normal, term(), map()}
+) ->
+    {ok, map()} | {error, term()}.
+finish_code_change({ok, State}) ->
+    {ok, State};
+finish_code_change({error, Reason}) ->
+    {error, Reason};
+finish_code_change({stop, normal, {error, wrong_expected_version}, _State}) ->
+    self() ! {sql_stream_store_actors, stop, normal},
+    {error, wrong_expected_version};
+finish_code_change({stop, Reason, _State}) ->
+    self() ! {sql_stream_store_actors, stop, Reason},
+    {error, Reason}.
 
 user_handler_ids(Ids) ->
     User = [Id || Id <- Ids, user_handler(Id)],
@@ -252,17 +309,24 @@ user_handler({sql_stream_store_actors_handler, _}) ->
 user_handler(_) ->
     false.
 
-change_handlers(_Manager, [], _OldVsn, _Extra) ->
-    ok;
-change_handlers(Manager, [Id | Rest], OldVsn, Extra) ->
+change_handlers(_Manager, [], _OldVsn, _Extra, Acc) ->
+    {ok, lists:append(lists:reverse(Acc))};
+change_handlers(Manager, [Id | Rest], OldVsn, Extra, Acc) ->
     case gen_event:call(Manager, Id, {code_change, OldVsn, Extra}, infinity) of
-        ok ->
-            change_handlers(Manager, Rest, OldVsn, Extra);
+        {ok, Events} when is_list(Events) ->
+            change_handlers(Manager, Rest, OldVsn, Extra, [Events | Acc]);
         {error, Reason} ->
             {error, Reason};
         Other ->
             {error, Other}
     end.
+
+event_list([]) ->
+    true;
+event_list([{Type, _Body} | Rest]) when is_binary(Type) ->
+    event_list(Rest);
+event_list(_) ->
+    false.
 
 -spec callback_shell(term()) -> {ok, module()} | {error, start_failed}.
 callback_shell(Module) ->
@@ -773,7 +837,16 @@ finish(State) ->
                 ok ->
                     case take_claim(State#{registered => true}) of
                         {ok, State1} ->
-                            start_open(State1);
+                            case start_open(State1) of
+                                {ok, Opened} ->
+                                    %% This process keeps running. A pure
+                                    %% boot is the tree pid; that init
+                                    %% overwrites this registration.
+                                    register_running(Opened),
+                                    {ok, Opened};
+                                Stop ->
+                                    Stop
+                            end;
                         {error, wrong_expected_version} ->
                             unregister_name(State#{registered => true}),
                             {stop, wrong_expected_version};
@@ -1623,6 +1696,51 @@ unregister_name(#{registered := true, register := {local, Name}} = State) when i
         erlang:unregister(Name)
     end);
 unregister_name(_) ->
+    ok.
+
+%% The process that returned from boot. A supervisor shell is not the
+%% public pid, so it does not register the tree. A registry miss must
+%% not fail boot or terminate.
+register_running(State) ->
+    register_pid(self(), running_modules(maps:get(behaviour, State, undefined))),
+    register_pid(maps:get(manager, State, undefined), [
+        sql_stream_store_actors_handler,
+        sql_stream_store_actors_directory
+    ]),
+    ok.
+
+unregister_running(State) ->
+    unregister_pid(self()),
+    unregister_pid(maps:get(manager, State, undefined)),
+    ok.
+
+running_modules(sql_stream_store_actors_supervisor) ->
+    [sql_stream_store_actors_supervisor];
+running_modules(Behaviour) when is_atom(Behaviour) ->
+    [Behaviour, sql_stream_store_actors];
+running_modules(_) ->
+    [sql_stream_store_actors].
+
+register_pid(Pid, Modules) when is_pid(Pid) ->
+    try sql_stream_store_actors_upgrade:register(Pid, Modules) of
+        _ ->
+            ok
+    catch
+        _:_ ->
+            ok
+    end;
+register_pid(_, _) ->
+    ok.
+
+unregister_pid(Pid) when is_pid(Pid) ->
+    try sql_stream_store_actors_upgrade:unregister(Pid) of
+        _ ->
+            ok
+    catch
+        _:_ ->
+            ok
+    end;
+unregister_pid(_) ->
     ok.
 
 child_tail(State, Id) ->

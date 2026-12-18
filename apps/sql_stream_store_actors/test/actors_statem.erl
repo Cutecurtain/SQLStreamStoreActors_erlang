@@ -1,5 +1,5 @@
 %%%-------------------------------------------------------------------
-%% @doc gen_statem callback. `code_change/4` can rename the live state.
+%% @doc gen_statem callback. A code-change fact can rename the state.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -21,6 +21,8 @@ callback_mode() ->
 init(_Args) ->
     {ok, idle, 0}.
 
+handle_event({<<"upgraded">>, #{<<"n">> := N}}, _) ->
+    {moved, {upgraded, N}};
 handle_event({<<"n">>, #{<<"n">> := N}}, {Name, _Data}) ->
     {Name, N};
 handle_event({_, _}, State) ->
@@ -31,8 +33,8 @@ idle({call, _From}, get, N) ->
 idle({call, _From}, {add, D}, N) when is_integer(D) ->
     {keep_state, ok, [{<<"n">>, #{<<"n">> => N + D}}]}.
 
-%% Live `{Name, Data}` only. Not written.
-code_change(_Old, idle, N, test_upgrade) ->
-    {ok, moved, {upgraded, N}};
-code_change(_Old, Name, Data, _Extra) ->
-    {ok, Name, Data}.
+%% A fact, or none. The name comes back from `handle_event/2`.
+code_change(_Old, _Name, N, test_upgrade) ->
+    {ok, [{<<"upgraded">>, #{<<"n">> => N}}]};
+code_change(_Old, _Name, _Data, _Extra) ->
+    {ok, []}.

@@ -32,11 +32,12 @@
 -callback init(term()) -> {ok, term(), term()} | {error, term()}.
 
 -callback terminate(term(), term(), term()) -> term().
-%% Live `{StateName, Data}` only. Not written. A restart still
-%% replays through `handle_event/2`. The shell reads the name back.
-%% Missing leaves the live state unchanged.
+%% Facts, or none. An empty list writes nothing. A list is appended,
+%% then `handle_event/2` applies it. A name that is not the result of
+%% that apply cannot be replayed. This does not return the next name.
+%% Missing writes nothing. `{error, Reason}` writes nothing.
 -callback code_change(term(), term(), term(), term()) ->
-    {ok, term(), term()} | {error, term()}.
+    {ok, [{binary(), term()}]} | {error, term()}.
 
 %% Decide, `handle_event_function` only. Optional so a
 %% `state_functions` user is not forced to export it. State function
@@ -99,6 +100,9 @@ handle_event(cast, EventContent, Name, State) ->
     decide(cast, EventContent, Name, State);
 handle_event(info, {gen_event_EXIT, _, Reason}, _Name, State) ->
     sql_stream_store_actors_runtime:on_handler_exit(Reason, State);
+%% `code_change` cannot stop. This runs after resume.
+handle_event(info, {sql_stream_store_actors, stop, Reason}, _Name, State) ->
+    {stop, Reason, State};
 handle_event(info, Message, Name, State) ->
     decide(info, Message, Name, State);
 %% A kept timeout action fires here. It is not a fact. Evolve does not arm it.
@@ -118,17 +122,26 @@ terminate(Reason, Name, State) ->
     end,
     sql_stream_store_actors_runtime:terminate(State).
 
-%% The shell map is not the domain. Upgrade every user handler, then
-%% read the name back. That is the gen_statem state name.
+%% Library Extra only refreshes the cached callback fun. OTP does that
+%% after this returns, not on resume. It writes nothing. Otherwise the
+%% user returns facts. `handle_event/2` applies them. The name read
+%% back is the gen_statem state name.
 -spec code_change(term(), term(), map(), term()) ->
     {ok, term(), map()} | {error, term()}.
-code_change(OldVsn, _Name, State, Extra) ->
-    case sql_stream_store_actors_runtime:code_change(State, OldVsn, Extra) of
-        ok ->
-            Name1 = state_name(sql_stream_store_actors_runtime:handler_state(State)),
-            {ok, Name1, State};
-        {error, Reason} ->
-            {error, Reason}
+code_change(OldVsn, Name, State, Extra) ->
+    case sql_stream_store_actors_runtime:library_upgrade(Extra) of
+        true ->
+            {ok, Name, State};
+        false ->
+            case sql_stream_store_actors_runtime:finish_code_change(
+                sql_stream_store_actors_runtime:code_change(State, OldVsn, Extra)
+            ) of
+                {ok, State1} ->
+                    Name1 = state_name(sql_stream_store_actors_runtime:handler_state(State1)),
+                    {ok, Name1, State1};
+                {error, Reason} ->
+                    {error, Reason}
+            end
     end.
 
 reply(From, Reply, State) ->
