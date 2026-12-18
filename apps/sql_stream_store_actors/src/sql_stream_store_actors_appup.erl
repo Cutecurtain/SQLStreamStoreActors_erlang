@@ -1,7 +1,7 @@
 %%%-------------------------------------------------------------------
-%% @doc Patch relup instructions. A patch relup uses `upgrade/0` on
-%% the way up and `downgrade/0` on the way down. Do not restart the
-%% application.
+%% @doc Patch relup instructions. Not the 1.0.0 to 1.1.0 upgrade.
+%% A later patch uses `upgrade/0` on the way up and `downgrade/0` on
+%% the way down. Do not restart the application for that patch.
 %% @end
 %%%-------------------------------------------------------------------
 

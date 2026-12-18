@@ -7,7 +7,7 @@ SQLite cursor adapter. One module. SQL is `priv/actor_supervisor_cursor.sql`.
 ```erlang
 {deps, [
     {sql_stream_store_sqlite, "1.0.0"},
-    {sql_stream_store_actors_sqlite, "1.0.0"}
+    {sql_stream_store_actors_sqlite, "1.1.0"}
 ]}.
 ```
 

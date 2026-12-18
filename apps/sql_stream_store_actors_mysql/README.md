@@ -7,7 +7,7 @@ MySQL cursor adapter. One module. SQL is `priv/actor_supervisor_cursor.sql`.
 ```erlang
 {deps, [
     {sql_stream_store_mysql, "1.0.0"},
-    {sql_stream_store_actors_mysql, "1.0.0"}
+    {sql_stream_store_actors_mysql, "1.1.0"}
 ]}.
 ```
 
