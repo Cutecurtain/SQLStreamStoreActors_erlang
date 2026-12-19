@@ -14,7 +14,7 @@ This comes in with whichever actors package you depend on. You do not usually li
 ]}.
 ```
 
-That pulls `sql_stream_store_common` 1.0.0. It does not pull a driver, a store application, a crypto application, or a dialect package.
+That pulls `sql_stream_store_common` 1.1.0. It does not pull a driver, a store application, a crypto application, or a dialect package.
 
 ## Usage
 
