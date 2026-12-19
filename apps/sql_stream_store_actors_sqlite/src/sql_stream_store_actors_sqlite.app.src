@@ -1,6 +1,6 @@
 {application, sql_stream_store_actors_sqlite, [
     {description, "SQLite cursor adapter for sql_stream_store_actors"},
-    {vsn, "1.1.0"},
+    {vsn, "1.2.0"},
     {registered, []},
     {applications, [
         kernel,

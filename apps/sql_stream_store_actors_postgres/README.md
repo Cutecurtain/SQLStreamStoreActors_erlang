@@ -7,7 +7,7 @@ Postgres cursor adapter. One module. SQL is `priv/actor_supervisor_cursor.sql`.
 ```erlang
 {deps, [
     {sql_stream_store_postgres, "1.1.0"},
-    {sql_stream_store_actors_postgres, "1.1.0"}
+    {sql_stream_store_actors_postgres, "1.2.0"}
 ]}.
 ```
 

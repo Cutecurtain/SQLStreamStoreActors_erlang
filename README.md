@@ -98,6 +98,14 @@ A dialect test checks out this repository's actors package, so it tests this tre
 
 The cross-store check is separate. It runs one actor script on every store and compares the streams, the directory, and the cursor version. It is not part of root `rebar3 ct`, because that lock would pin every driver. `script/ci` runs it after the application suites.
 
+# Upgrades
+
+1.2.0 is a boot version. It has no `.appup`. A node on 1.1.0 or 1.0.0 cannot relup to it. Restart onto 1.2.0.
+
+Store and crypto 1.0.0 have no upgrade support. That arrived in their 1.1.0, and that version has no `.appup` either. An actors appup cannot relup those applications. 1.1.1 cannot carry the dependency change.
+
+A later patch of a changed application uses `sql_stream_store_actors_appup:upgrade/0` on the way up and `downgrade/0` on the way down. That list is not the 1.2.0 boot. Do not restart the application for that patch. The Extra is `{sql_stream_store_actors, upgrade}`.
+
 # Publishing
 
 Publish from the application directory. `rebar3 hex publish --app` at this root uses the umbrella lock, and that lock would pin every driver. `sql_stream_store_actors` goes first. The dialect packages depend on it.
