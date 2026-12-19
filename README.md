@@ -94,7 +94,7 @@ Each application is tested from its own directory. `script/ci` does that. GitHub
 
 Postgres, MySQL, and SQL Server need Docker. SQL Server also needs ODBC Driver 18. A missing Docker daemon is a report, not a skipped assertion. Each suite removes the container it used. SQLite does not start one.
 
-Until `sql_stream_store_actors` is on Hex, a dialect test needs a checkout. `script/ci` creates it. Fixture modules are not published. The suite symlinks the sibling fixture. Do not copy it. Do not modify `../SQLStreamStore_erlang`.
+A dialect test checks out this repository's actors package, so it tests this tree and not the Hex release. `script/ci` creates that checkout. Store and crypto packages come from Hex. Fixture modules are not published. The suite symlinks the sibling fixture. Do not copy it. Do not modify `../SQLStreamStore_erlang`.
 
 The cross-store check is separate. It runs one actor script on every store and compares the streams, the directory, and the cursor version. It is not part of root `rebar3 ct`, because that lock would pin every driver. `script/ci` runs it after the application suites.
 

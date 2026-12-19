@@ -49,7 +49,7 @@ Ctrl-C the server process and run `./server` the same way. The clients wait and 
 
 The event contract is [docs/events.md](../../docs/events.md). The cursor contract is [docs/cursor.md](../../docs/cursor.md). The cursor is the dialect adapter. Encryption is the wrapper around the store. The cursor does not go through the wrapper. The actor does not branch on either.
 
-This directory is its own rebar3 project. Do not compile it from the repository root. That lock would pin every driver. `script/prepare` links checkouts of this repository and the sibling store and crypto repos. Drivers come from Hex.
+This directory is its own rebar3 project. Do not compile it from the repository root. That lock would pin every driver. `script/prepare` links checkouts of this repository's actor packages. Store, crypto, and drivers come from Hex.
 
 ## Scripted check
 

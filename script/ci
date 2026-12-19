@@ -54,21 +54,12 @@ warm_mssql() {
     exit 1
 }
 
-# Checkouts stand in for packages that are not on Hex yet.
+# Check out this repository's actors package so a dialect test uses this
+# tree, not the Hex release. Store and crypto packages come from Hex.
 # A dialect test must not fetch the other dialects.
-# The SQL Server store checkout is the sibling with the IdOriginal
-# hash index. The Hex package still indexes the full NVARCHAR(1000).
-# Every dialect test profile is the store plus that dialect's crypto
-# app. Neither is a package dependency. The common app does not get
-# these checkouts.
-link_dialect() {
+link_actors() {
     dir=$1
-    dialect=$2
     ln -sfn ../../sql_stream_store_actors "$dir/_checkouts/sql_stream_store_actors"
-    ln -sfn ../../../../SQLEncryptedStreamStore_erlang/apps/sql_stream_store_crypto \
-        "$dir/_checkouts/sql_stream_store_crypto"
-    ln -sfn ../../../../SQLEncryptedStreamStore_erlang/apps/sql_stream_store_crypto_$dialect \
-        "$dir/_checkouts/sql_stream_store_crypto_$dialect"
 }
 
 prepare_app() {
@@ -78,19 +69,8 @@ prepare_app() {
     case "$app" in
         sql_stream_store_actors)
             ;;
-        sql_stream_store_actors_postgres)
-            link_dialect "$dir" postgres
-            ;;
-        sql_stream_store_actors_mysql)
-            link_dialect "$dir" mysql
-            ;;
-        sql_stream_store_actors_sqlite)
-            link_dialect "$dir" sqlite
-            ;;
-        sql_stream_store_actors_mssql)
-            link_dialect "$dir" mssql
-            ln -sfn ../../../../SQLStreamStore_erlang/apps/sql_stream_store_mssql \
-                "$dir/_checkouts/sql_stream_store_mssql"
+        sql_stream_store_actors_postgres|sql_stream_store_actors_mysql|sql_stream_store_actors_sqlite|sql_stream_store_actors_mssql)
+            link_actors "$dir"
             ;;
         *)
             echo "unknown application $app" >&2
@@ -113,8 +93,6 @@ run_identity() {
     ln -sfn ../../apps/sql_stream_store_actors_mysql "$dir/_checkouts/sql_stream_store_actors_mysql"
     ln -sfn ../../apps/sql_stream_store_actors_sqlite "$dir/_checkouts/sql_stream_store_actors_sqlite"
     ln -sfn ../../apps/sql_stream_store_actors_mssql "$dir/_checkouts/sql_stream_store_actors_mssql"
-    ln -sfn ../../../SQLStreamStore_erlang/apps/sql_stream_store_mssql \
-        "$dir/_checkouts/sql_stream_store_mssql"
     ( cd "$dir" && rebar3 ct )
 }
 
