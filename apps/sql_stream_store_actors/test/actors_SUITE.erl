@@ -1248,11 +1248,17 @@ assert_secret_hidden(Config, Id, Module) ->
         Status = sys:get_status(Pid),
         false = contains_secret(Status, Secret),
         true = is_pid(Pid),
+        %% Callback error. The shell stops with `command_failed`, which
+        %% is a gen_server crash report. `exit(Pid, kill)` is not.
         {error, command_failed} = sql_stream_store_actors:command(Pid, {crash, Secret}),
-        actors_ct:wait_dead(Pid),
-        Log = collect_logs([]),
-        false = contains_secret(Log, Secret),
-        false = contains_secret(Status, Secret)
+        Report = wait_crash_report(Pid),
+        true = is_crash_report(Report, Pid),
+        Text = crash_report_text(Report),
+        true = crash_report_text_captured(Text),
+        false = contains_secret(Report, Secret),
+        false = contains_secret(Text, Secret),
+        false = contains_secret(Status, Secret),
+        actors_ct:wait_dead(Pid)
     after
         _ = logger:remove_handler(Handler),
         flush_logs(),
@@ -1263,15 +1269,36 @@ contains_secret(Term, Secret) ->
     Bin = iolist_to_binary(io_lib:format("~0p", [Term])),
     binary:match(Bin, Secret) =/= nomatch.
 
-collect_logs(Acc) ->
+%% Block until this pid's gen_server terminate report arrives. No
+%% timeout: a missing report fails the case on the Common Test
+%% timetrap, and an empty capture cannot pass.
+wait_crash_report(Pid) ->
     receive
-        {actors_secret_log, Event} ->
-            collect_logs([Event | Acc]);
-        {'EXIT', _Pid, _Reason} ->
-            collect_logs(Acc)
-    after 200 ->
-        lists:reverse(Acc)
+        {actors_secret_log, #{msg := {report, #{label := {gen_server, terminate}, name := Pid} = Report}}} ->
+            Report;
+        {actors_secret_log, _Other} ->
+            wait_crash_report(Pid);
+        {'EXIT', _OtherPid, _Reason} ->
+            wait_crash_report(Pid)
     end.
+
+is_crash_report(#{label := {gen_server, terminate}, name := Pid, reason := command_failed}, Pid) ->
+    true;
+is_crash_report(_Report, _Pid) ->
+    false.
+
+crash_report_text(Report) ->
+    Text = gen_server:format_log(Report, #{
+        single_line => false,
+        depth => unlimited,
+        chars_limit => unlimited
+    }),
+    unicode:characters_to_binary(Text).
+
+crash_report_text_captured(Text) when is_binary(Text) ->
+    binary:match(Text, <<"terminating">>) =/= nomatch andalso
+        binary:match(Text, <<"Last message">>) =/= nomatch andalso
+        binary:match(Text, <<"Server state">>) =/= nomatch.
 
 flush_logs() ->
     receive
