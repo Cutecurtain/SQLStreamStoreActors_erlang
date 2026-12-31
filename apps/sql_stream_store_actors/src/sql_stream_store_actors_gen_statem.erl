@@ -81,17 +81,18 @@ callback_mode() ->
 init(Opts) ->
     case sql_stream_store_actors_runtime:boot(Opts) of
         {ok, State} ->
-            ok = sql_stream_store_actors_runtime:remember_domain(State),
-            Name = state_name(sql_stream_store_actors_runtime:handler_state(State)),
-            {ok, Name, State, [{next_event, internal, release}]};
+            State1 = sql_stream_store_actors_runtime:with_domain(State),
+            Name = state_name(maps:get(domain, State1, undefined)),
+            {ok, Name, State1, [{next_event, internal, release}]};
         {stop, Reason} ->
             {stop, Reason}
     end.
 
 -spec handle_event(term(), term(), term(), map()) -> term().
 handle_event(internal, release, _Name, State) ->
-    State1 = sql_stream_store_actors_runtime:release(State),
-    ok = sql_stream_store_actors_runtime:remember_domain(State1),
+    State1 = sql_stream_store_actors_runtime:with_domain(
+        sql_stream_store_actors_runtime:release(State)
+    ),
     {keep_state, State1};
 handle_event({call, From}, sync, _Name, State) ->
     reply(From, ok, State);
@@ -136,7 +137,6 @@ handle_event({timeout, _TimeoutName} = EventType, EventContent, Name, State) ->
 
 -spec terminate(term(), term(), term()) -> ok.
 terminate(Reason, Name, State) ->
-    ok = sql_stream_store_actors_runtime:remember_domain(State),
     try user_terminate(Reason, Name, State)
     catch
         _:_ ->
@@ -146,15 +146,11 @@ terminate(Reason, Name, State) ->
 
 -spec format_status(map()) -> map().
 format_status(Status) ->
-    Formatted = sql_stream_store_actors_runtime:format_status(Status),
-    ok = sql_stream_store_actors_runtime:forget_domain_after_status(Status),
-    Formatted.
+    sql_stream_store_actors_runtime:format_status(Status).
 
 -spec format_status(normal | terminate, list()) -> term().
 format_status(Opt, StatusData) ->
-    Formatted = sql_stream_store_actors_runtime:format_status(Opt, StatusData),
-    ok = sql_stream_store_actors_runtime:forget_domain_after_status(Opt),
-    Formatted.
+    sql_stream_store_actors_runtime:format_status(Opt, StatusData).
 
 %% Library Extra only refreshes the cached callback fun. OTP does that
 %% after this returns, not on resume. It writes nothing. Otherwise the
@@ -171,9 +167,9 @@ code_change(OldVsn, Name, State, Extra) ->
                 sql_stream_store_actors_runtime:code_change(State, OldVsn, Extra)
             ) of
                 {ok, State1} ->
-                    ok = sql_stream_store_actors_runtime:remember_domain(State1),
-                    Name1 = state_name(sql_stream_store_actors_runtime:handler_state(State1)),
-                    {ok, Name1, State1};
+                    State2 = sql_stream_store_actors_runtime:with_domain(State1),
+                    Name1 = state_name(maps:get(domain, State2, undefined)),
+                    {ok, Name1, State2};
                 {error, Reason} ->
                     {error, Reason}
             end
@@ -346,8 +342,13 @@ keep_action(_) ->
 apply_events(EventType, Reply, Name, State, Events, Actions) ->
     case sql_stream_store_actors_runtime:append_facts(State, Events) of
         {ok, State1} ->
-            ok = sql_stream_store_actors_runtime:remember_domain(State1),
-            committed(EventType, Reply, Name, State1, Actions);
+            committed(
+                EventType,
+                Reply,
+                Name,
+                sql_stream_store_actors_runtime:with_domain(State1),
+                Actions
+            );
         {error, Reason} ->
             append_error(EventType, Reason, State);
         {stop, normal, {error, wrong_expected_version}, State1} ->
@@ -360,7 +361,7 @@ apply_events(EventType, Reply, Name, State, Events, Actions) ->
     end.
 
 committed(EventType, Reply, Name, State1, Actions) ->
-    Name1 = state_name(sql_stream_store_actors_runtime:handler_state(State1)),
+    Name1 = state_name(maps:get(domain, State1, undefined)),
     ResultActions = reply_actions(EventType, Reply) ++ Actions,
     case Name1 =:= Name of
         true ->

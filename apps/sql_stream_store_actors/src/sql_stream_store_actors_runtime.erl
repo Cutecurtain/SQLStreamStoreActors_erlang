@@ -74,9 +74,7 @@
     library_upgrade/1,
     open_child_start/1,
     has_call/1,
-    remember_domain/1,
-    forget_domain/0,
-    forget_domain_after_status/1,
+    with_domain/1,
     format_status/1,
     format_status/2,
     format_handler_status/1,
@@ -116,73 +114,17 @@ append_facts(State, Events) when is_list(Events) ->
 handler_state(#{manager := Manager}) when is_pid(Manager) ->
     gen_event:call(Manager, ?BEHAVIOUR_HANDLER, state, infinity).
 
-%% Domain lives in the handler. `terminate/1` stops that manager
-%% before OTP calls `format_status`. Keep the last domain in ETS,
-%% not in the process dictionary: `sys:get_status/1` prints the
-%% dictionary unredacted.
--define(DOMAIN_TABLE, sql_stream_store_actors_domain).
-
--spec remember_domain(map()) -> ok.
-remember_domain(State) ->
+%% Domain lives in the handler. Copy it into the shell state so
+%% `format_status` can read it after `terminate/1` stops the manager.
+%% The copy stays in this process. It is not a named table.
+-spec with_domain(map()) -> map().
+with_domain(State) ->
     try handler_state(State) of
         Domain ->
-            ok = ensure_domain_table(),
-            true = ets:insert(?DOMAIN_TABLE, {self(), Domain}),
-            ok
+            State#{domain => Domain}
     catch
         _:_ ->
-            ok
-    end.
-
-ensure_domain_table() ->
-    case ets:info(?DOMAIN_TABLE) of
-        undefined ->
-            try ets:new(?DOMAIN_TABLE, [named_table, public, set, {read_concurrency, true}]) of
-                _ ->
-                    ok
-            catch
-                error:badarg ->
-                    ok
-            end;
-        _ ->
-            ok
-    end.
-
-forget_domain() ->
-    case ets:info(?DOMAIN_TABLE) of
-        undefined ->
-            ok;
-        _ ->
-            ets:delete(?DOMAIN_TABLE, self()),
-            ok
-    end.
-
-%% Drop the cache only for a terminate status. `sys:get_status/1`
-%% can run again while the process is still up.
--spec forget_domain_after_status(map() | normal | terminate) -> ok.
-forget_domain_after_status(terminate) ->
-    forget_domain();
-forget_domain_after_status(Status) when is_map(Status) ->
-    case maps:is_key(reason, Status) of
-        true ->
-            forget_domain();
-        false ->
-            ok
-    end;
-forget_domain_after_status(_) ->
-    ok.
-
-cached_domain() ->
-    case ets:info(?DOMAIN_TABLE) of
-        undefined ->
-            redacted;
-        _ ->
-            case ets:lookup(?DOMAIN_TABLE, self()) of
-                [{_, Domain}] ->
-                    Domain;
-                [] ->
-                    redacted
-            end
+            State
     end.
 
 %% OTP 25+ calls `format_status/1` with a map. The shell state is the
@@ -209,8 +151,8 @@ format_status(Opt, [_PDict, State]) ->
 format_status(Opt, [State]) ->
     Formatted = format_status(Opt, #{state => State}),
     maps:get(state, Formatted, redacted);
-format_status(_Opt, Status) ->
-    Status.
+format_status(_Opt, _Status) ->
+    redacted.
 
 %% The handler map holds the domain. OTP calls this module, not the
 %% user module. Delegate, or hide the domain.
@@ -231,8 +173,8 @@ format_handler_status(Opt, [_PDict, State]) ->
 format_handler_status(Opt, [State]) ->
     Formatted = format_handler_status(Opt, #{state => State}),
     maps:get(state, Formatted, redacted);
-format_handler_status(_Opt, Status) ->
-    Status.
+format_handler_status(_Opt, _Status) ->
+    redacted.
 
 format_shell_status(Opt, Status) ->
     Shell = shell_map(Status),
@@ -370,11 +312,13 @@ redact_log_event({noreply, _State}) ->
 redact_log_event(_Event) ->
     redacted.
 
-%% Do not call the handler here. `sys:get_status/1` runs while the
-%% process is suspended, and a suspended handler does not answer
-%% `gen_event:call`. The cache is filled while the process is running.
+%% Read the copy kept in the shell state. Do not call the handler
+%% here: `terminate/1` has already stopped it, and a suspended
+%% handler does not answer `gen_event:call`.
+domain_for_status(#{domain := Domain}) ->
+    Domain;
 domain_for_status(_Shell) ->
-    cached_domain().
+    redacted.
 
 shell_module(#{module := Module}) when is_atom(Module) ->
     Module;
@@ -451,7 +395,6 @@ on_handler_exit(Reason, State) ->
 
 -spec terminate(map()) -> ok.
 terminate(State) ->
-    remember_domain(State),
     stop_tree(State),
     unregister_name(State),
     unregister_running(State),

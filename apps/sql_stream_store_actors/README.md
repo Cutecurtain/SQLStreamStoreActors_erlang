@@ -10,7 +10,7 @@ This comes in with whichever actors package you depend on. You do not usually li
 
 ```erlang
 {deps, [
-    {sql_stream_store_actors, "1.2.1"}
+    {sql_stream_store_actors, "1.2.2"}
 ]}.
 ```
 
@@ -45,7 +45,7 @@ Decide returns facts. `handle_event({Type, Body}, State) -> State` applies them.
 
 1.2.0 is a boot version. It has no `.appup`. A node on 1.1.0 or 1.0.0 cannot relup to it. Restart onto 1.2.0. Store and crypto 1.0.0 have no upgrade support. That arrived in their 1.1.0, and that version is itself a boot version with no `.appup`. A complex actors appup cannot relup those applications, so 1.1.1 cannot carry this dependency change.
 
-1.2.1 patches 1.2.0. It does not restart the application. `sql_stream_store_actors.appup` uses `sql_stream_store_actors_appup:upgrade/0` on the way up and `downgrade/0` on the way down. The Extra is `{sql_stream_store_actors, upgrade}`. That refreshes the cached callbacks and does not call your `code_change`. Your `code_change` still runs for `sys:change_code` with your own Extra, and for an appup that updates your module, on a gen_server or a gen_statem. On a supervisor it does not. The shell is not the registered process. A child spec lists the shell and your module. A supervisor child also lists `sql_stream_store_actors_tree`. A hand-written spec whose start module is `sql_stream_store_actors` is still found, because the patch updates that module.
+1.2.1 must not be used. 1.2.2 patches 1.2.0 and 1.2.1. It does not restart the application. `sql_stream_store_actors.appup` uses `sql_stream_store_actors_appup:upgrade/0` on the way up and `downgrade/0` on the way down. The Extra is `{sql_stream_store_actors, upgrade}`. That refreshes the cached callbacks and does not call your `code_change`. Your `code_change` still runs for `sys:change_code` with your own Extra, and for an appup that updates your module, on a gen_server or a gen_statem. On a supervisor it does not. The shell is not the registered process. A child spec lists the shell and your module. A supervisor child also lists `sql_stream_store_actors_tree`. A hand-written spec whose start module is `sql_stream_store_actors` is still found, because the patch updates that module.
 
 The shell implements `format_status/1` and legacy `format_status/2`. OTP calls the shell. If your module exports `format_status`, the shell calls it with your domain as `state`. If it does not, the default hides domain state and the last message.
 
