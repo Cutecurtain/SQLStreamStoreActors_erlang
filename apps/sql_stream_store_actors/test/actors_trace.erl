@@ -8,10 +8,13 @@
 
 -behaviour(sql_stream_store).
 
+-include_lib("sql_stream_store_common/include/sql_stream_store.hrl").
+
 -export([
     start/1,
     calls/1,
     shred/2,
+    append_on_forward/2,
     append_to_stream/4,
     delete_stream/3,
     delete_message/3,
@@ -35,6 +38,12 @@ start(Inner) ->
     Tab = ets:new(?MODULE, [public, set]),
     ets:insert(Tab, [{inner, Inner}, {seq, 0}, {shredded, #{}}]),
     {ok, sql_stream_store:store(?MODULE, Tab)}.
+
+%% The next forward read of `Id` appends one event first. Used to
+%% show that a write during replay fails the claim.
+append_on_forward({store, ?MODULE, Tab}, Id) when is_binary(Id) ->
+    ets:insert(Tab, {append_on_forward, Id}),
+    ok.
 
 calls({store, ?MODULE, Tab}) ->
     Listed = lists:sort([Item || {{call, _}, _} = Item <- ets:tab2list(Tab)]),
@@ -60,9 +69,29 @@ set_stream_metadata(Tab, StreamId, Expected, MaxAge, MaxCount, Metadata) ->
 
 read_stream_forwards(Tab, StreamId, From, Count, Prefetch) ->
     log(Tab, {read_stream_forwards, StreamId, From, Count, Prefetch}),
+    maybe_append_on_forward(Tab, StreamId),
     shredded_or(Tab, StreamId, fun() ->
         forward(read_stream_forwards, Tab, [StreamId, From, Count, Prefetch])
     end).
+
+maybe_append_on_forward(Tab, StreamId) ->
+    case ets:lookup(Tab, append_on_forward) of
+        [{append_on_forward, StreamId}] ->
+            ets:delete(Tab, append_on_forward),
+            [{inner, Inner}] = ets:lookup(Tab, inner),
+            Message = #new_stream_message{
+                message_id = sql_stream_store_actors_io:message_id(),
+                type = <<"n">>,
+                json_data = <<"{\"n\":0}">>,
+                json_metadata = <<"{}">>
+            },
+            {ok, _} = sql_stream_store:append_to_stream(
+                Inner, StreamId, ?EXPECTED_VERSION_ANY, [Message]
+            ),
+            ok;
+        _ ->
+            ok
+    end.
 
 read_stream_backwards(Tab, StreamId, From, Count, Prefetch) ->
     log(Tab, {read_stream_backwards, StreamId, From, Count, Prefetch}),

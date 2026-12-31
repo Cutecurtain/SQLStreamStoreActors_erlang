@@ -1,9 +1,9 @@
 %%%-------------------------------------------------------------------
 %% @doc Patch relup instructions. Not a boot upgrade.
 %% 1.2.0 has no `.appup`. A node on 1.1.0 or 1.0.0 cannot relup to it.
-%% 1.2.5 patches 1.2.0, 1.2.1, 1.2.2, 1.2.3, and 1.2.4. Do not use 1.2.1.
+%% 1.3.0 upgrades 1.2.5 and 1.2.0. Do not use 1.2.1.
 %% The `.appup` uses `upgrade/0` on the way up and `downgrade/0` on the
-%% way down. Do not restart the application for that patch.
+%% way down. Do not restart the application.
 %%
 %% Load `sql_stream_store_actors_runtime` before updating the handler.
 %% The 1.2.4 handler wraps the domain as `{domain, Domain}`. An older

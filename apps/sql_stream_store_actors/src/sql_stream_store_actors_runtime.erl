@@ -596,14 +596,15 @@ library_upgrade(_) ->
 -spec code_change(map(), term(), term()) ->
     {ok, map()} | {error, term()} | {stop, term(), map()} | {stop, normal, term(), map()}.
 code_change(#{manager := Manager} = State, OldVsn, Extra) when is_pid(Manager) ->
+    State1 = ensure_page_size(State),
     Ids = user_handler_ids(gen_event:which_handlers(Manager)),
     case change_handlers(Manager, Ids, OldVsn, Extra, []) of
         {ok, []} ->
-            {ok, State};
+            {ok, State1};
         {ok, Events} ->
             case event_list(Events) of
                 true ->
-                    append_facts(State, Events);
+                    append_facts(State1, Events);
                 false ->
                     {error, bad_return}
             end;
@@ -611,7 +612,20 @@ code_change(#{manager := Manager} = State, OldVsn, Extra) when is_pid(Manager) -
             {error, Reason}
     end;
 code_change(State, _OldVsn, _Extra) ->
-    {ok, State}.
+    {ok, ensure_page_size(State)}.
+
+%% A process started before 1.3.0 has no `page_size`. The old read
+%% used 256. Keep that until the process stops.
+ensure_page_size(State) ->
+    State#{page_size => page_size_of(State)}.
+
+page_size_of(State) ->
+    case maps:find(page_size, State) of
+        {ok, Page} when is_integer(Page), Page >= 1, Page =< 10000 ->
+            Page;
+        _ ->
+            256
+    end.
 
 %% `code_change` cannot stop the process. The message runs after resume.
 -spec finish_code_change(
@@ -677,6 +691,14 @@ callback_shell(Module) ->
     end.
 
 prepare(Opts) ->
+    case sql_stream_store_actors_io:page_size(Opts) of
+        {error, Reason} ->
+            {stop, Reason};
+        {ok, Page} ->
+            prepare_id(Opts#{page_size => Page})
+    end.
+
+prepare_id(Opts) ->
     State = normalize(Opts),
     case sql_stream_store_actors_id:validate(maps:get(id, State)) of
         {error, bad_id} ->
@@ -725,7 +747,8 @@ normalize(Opts) ->
         registered => false,
         release_ids => [],
         manager => undefined,
-        drop => lease_types()
+        drop => lease_types(),
+        page_size => maps:get(page_size, Opts)
     }.
 
 prepare_tail(State) ->
@@ -950,87 +973,92 @@ fold_existing(State, Reopen) ->
     end.
 
 fold_edge(State) ->
-    Store = maps:get(store, State),
-    Id = maps:get(id, State),
-    case sql_stream_store_actors_io:read_forwards(Store, Id, ?STREAM_VERSION_START) of
+    case replay_pages(State, ?STREAM_VERSION_START, check) of
         {error, shredded} ->
             {stop, shredded};
-        {ok, Messages, _Tip} ->
-            case replay(State, Messages, check) of
-                {ok, State1} ->
-                    {ok, State1#{release_ids => []}};
-                {stop, _} = Stop ->
-                    Stop
-            end;
+        {ok, State1} ->
+            {ok, State1#{release_ids => []}};
+        {stop, _} = Stop ->
+            Stop;
         {error, Reason} ->
             {stop, Reason}
     end.
 
 fold_supervisor(State, _Reopen) ->
-    case directory_read(State) of
+    case directory_fold(State) of
         {error, Reason} ->
             {stop, Reason};
-        {ok, Messages, Tip, HadRow} ->
+        {ok, Directory, Tip, HadRow} ->
             %% The handler is the applier. Do not store a shell map.
             %% Do not apply the version-0 domain batch here.
-            case apply_directory(State, Messages) of
-                {error, {fold_failed, Ref}} ->
-                    case write_poison(State, maps:get(id, State), <<"fold_failed">>, Ref) of
-                        {ok, _} ->
-                            {stop, {fold_failed, Ref}};
-                        Other ->
-                            {stop, {poison_failed, Other}}
-                    end;
-                {error, Reason} ->
-                    {stop, Reason};
-                {ok, Directory} ->
-                    ok = write_bound(State, HadRow, Directory, Tip),
-                    case fold_own_state(State) of
-                        {ok, State2} ->
-                            Release = quarantined_ids(Directory),
-                            {ok, State2#{release_ids => Release}};
-                        {stop, _} = Stop ->
-                            Stop
-                    end
+            ok = write_bound(State, HadRow, Directory, Tip),
+            case fold_own_state(State) of
+                {ok, State2} ->
+                    Release = quarantined_ids(Directory),
+                    {ok, State2#{release_ids => Release}};
+                {stop, _} = Stop ->
+                    Stop
             end
     end.
 
-directory_read(State) ->
-    Store = maps:get(store, State),
+directory_fold(State) ->
     Cursor = maps:get(cursor, State),
     Id = maps:get(id, State),
     case sql_stream_store_actors_cursor:read_cursor(Cursor, Id) of
         {error, _} = Error ->
             Error;
         {ok, none} ->
-            forwards_from(Store, Id, ?STREAM_VERSION_START, none);
+            fold_directory_from(State, ?STREAM_VERSION_START, none);
         {ok, {Version, _Pos} = Bound} ->
-            case forwards_from(Store, Id, Version, Bound) of
-                {ok, Messages, Tip, _} = Ok ->
-                    case lies(Messages, Version) of
-                        true ->
-                            forwards_from(Store, Id, ?STREAM_VERSION_START, none);
-                        false ->
-                            {ok, Messages, Tip, Bound} = Ok,
-                            Ok
-                    end;
+            case cursor_lies(State, Version) of
                 {error, _} = Error ->
-                    Error
+                    Error;
+                true ->
+                    fold_directory_from(State, ?STREAM_VERSION_START, none);
+                false ->
+                    fold_directory_from(State, Version, Bound)
             end
     end.
 
-forwards_from(Store, Id, From, HadRow) ->
-    case sql_stream_store_actors_io:read_forwards(Store, Id, From) of
-        {ok, Messages, Tip} ->
-            {ok, Messages, Tip, HadRow};
+cursor_lies(State, Version) ->
+    Store = maps:get(store, State),
+    Id = maps:get(id, State),
+    Page = page_size_of(State),
+    case sql_stream_store_actors_io:first_forwards(Store, Id, Version, Page) of
+        {ok, #stream_message{stream_version = Seen}} when Seen < Version ->
+            true;
+        {ok, _} ->
+            false;
         {error, _} = Error ->
             Error
     end.
 
-lies([#stream_message{stream_version = Version} | _], CursorVersion) when Version < CursorVersion ->
-    true;
-lies(_, _) ->
-    false.
+fold_directory_from(State, From, HadRow) ->
+    Store = maps:get(store, State),
+    Id = maps:get(id, State),
+    Page = page_size_of(State),
+    case sql_stream_store_actors_io:fold_forwards(
+        Store, Id, From, Page, fun(Ms, Directory) -> apply_directory_page(State, Ms, Directory) end, #{}
+    ) of
+        {ok, Directory, Tip} ->
+            {ok, Directory, Tip, HadRow};
+        {error, {fold_failed, Ref}} ->
+            case write_poison(State, Id, <<"fold_failed">>, Ref) of
+                {ok, _} ->
+                    {error, {fold_failed, Ref}};
+                Other ->
+                    {error, {poison_failed, Other}}
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+%% A shell keeps the directory in the handler. A pure supervisor
+%% threads the map, because it has no handler.
+apply_directory_page(#{manager := Manager} = State, Messages, _Directory) when is_pid(Manager) ->
+    apply_directory(State, Messages);
+apply_directory_page(_State, Messages, Directory) ->
+    sql_stream_store_actors_fold:directory(Messages, Directory).
 
 %% Domain read is a separate forward read from version 0. Skip it
 %% when `handle_event/2` is missing and there are no extra handlers,
@@ -1041,16 +1069,44 @@ fold_own_state(State) ->
         false ->
             {ok, State};
         true ->
-            Store = maps:get(store, State),
-            Id = maps:get(id, State),
-            case sql_stream_store_actors_io:read_forwards(Store, Id, ?STREAM_VERSION_START) of
+            case replay_pages(State, ?STREAM_VERSION_START, ignore) of
                 {error, shredded} ->
                     {stop, shredded};
-                {ok, Messages, _Tip} ->
-                    replay(State, Messages, ignore);
+                {ok, State1} ->
+                    {ok, State1};
+                {stop, _} = Stop ->
+                    Stop;
                 {error, Reason} ->
                     {stop, Reason}
             end
+    end.
+
+%% One page at a time. The page is applied, then dropped.
+replay_pages(State, From, Poison) ->
+    Store = maps:get(store, State),
+    Id = maps:get(id, State),
+    Page = page_size_of(State),
+    case sql_stream_store_actors_io:fold_forwards(
+        Store,
+        Id,
+        From,
+        Page,
+        fun(Ms, _) ->
+            case replay(State, Ms, Poison) of
+                {ok, _} ->
+                    {ok, ok};
+                {stop, Reason} ->
+                    {error, {stop, Reason}}
+            end
+        end,
+        ok
+    ) of
+        {ok, _, _} ->
+            {ok, State};
+        {error, {stop, Reason}} ->
+            {stop, Reason};
+        {error, _} = Error ->
+            Error
     end.
 
 domain_read(State) ->
@@ -1207,7 +1263,7 @@ block_challenge(_) ->
 take_claim(State) ->
     Store = maps:get(store, State),
     Id = maps:get(id, State),
-    case sql_stream_store_actors_io:latest_claim(Store, Id) of
+    case sql_stream_store_actors_io:latest_claim(Store, Id, page_size_of(State)) of
         {error, _} = Error ->
             Error;
         {ok, none} ->
@@ -1372,6 +1428,7 @@ start_child(State, Id, Child, Reopen) ->
                         args => maps:get(args, Child, #{}),
                         register => global,
                         lease_ms => maps:get(lease_ms, State),
+                        page_size => page_size_of(State),
                         reopen => Reopen,
                         restart => restart_of(State, Id)
                     },
@@ -1555,16 +1612,35 @@ apply_committed(State, Version) when is_integer(Version) ->
     end.
 
 read_committed(State, Version) ->
-    case sql_stream_store_actors_io:read_forwards(
-        maps:get(store, State), maps:get(id, State), Version
-    ) of
-        {ok, Messages, _} ->
-            case [M || #stream_message{stream_version = V} = M <- Messages, V =:= Version] of
-                [Message] ->
-                    {ok, Message};
+    Store = maps:get(store, State),
+    Id = maps:get(id, State),
+    Page = page_size_of(State),
+    case sql_stream_store_actors_io:fold_forwards(
+        Store,
+        Id,
+        Version,
+        Page,
+        fun(Ms, Found) ->
+            case Found of
+                undefined ->
+                    case [M || #stream_message{stream_version = V} = M <- Ms, V =:= Version] of
+                        [Message] ->
+                            {halt, Message};
+                        [] ->
+                            {ok, undefined};
+                        _ ->
+                            {error, notify_failed}
+                    end;
                 _ ->
-                    {error, notify_failed}
-            end;
+                    {ok, Found}
+            end
+        end,
+        undefined
+    ) of
+        {ok, #stream_message{} = Message, _} ->
+            {ok, Message};
+        {ok, _, _} ->
+            {error, notify_failed};
         {error, _} = Error ->
             Error
     end.
@@ -1650,10 +1726,29 @@ append_user(State, Events) ->
 %% Re-read so the wrapper has the real message id and position.
 notify_committed(State, Count, Version) ->
     First = Version - Count + 1,
-    case sql_stream_store_actors_io:read_forwards(maps:get(store, State), maps:get(id, State), First) of
-        {ok, Messages, _} ->
-            Batch = [Message || #stream_message{stream_version = V} = Message <- Messages,
-                                V >= First, V =< Version],
+    Store = maps:get(store, State),
+    Id = maps:get(id, State),
+    Page = page_size_of(State),
+    case sql_stream_store_actors_io:fold_forwards(
+        Store,
+        Id,
+        First,
+        Page,
+        fun(Ms, Acc) ->
+            Keep = [Message || #stream_message{stream_version = V} = Message <- Ms,
+                               V >= First, V =< Version],
+            Acc1 = Keep ++ Acc,
+            case lists:any(fun(#stream_message{stream_version = V}) -> V >= Version end, Ms) of
+                true ->
+                    {halt, Acc1};
+                false ->
+                    {ok, Acc1}
+            end
+        end,
+        []
+    ) of
+        {ok, Rev, _} ->
+            Batch = lists:reverse(Rev),
             case length(Batch) of
                 Count ->
                     notify(State, Batch);
@@ -1717,6 +1812,7 @@ open_opts(State, ChildId, Module, Args) ->
         args => Args,
         register => global,
         lease_ms => maps:get(lease_ms, State),
+        page_size => page_size_of(State),
         reopen => false,
         parent => self(),
         parent_id => maps:get(id, State),
@@ -2171,27 +2267,15 @@ has_call(_) ->
 %% Claim and the directory fold, for a supervisor with no shell. The
 %% same fold function. No version-0 domain read. No handler.
 fold_pure(State) ->
-    case directory_read(State) of
+    case directory_fold(State) of
         {error, Reason} ->
             {stop, Reason};
-        {ok, Messages, Tip, HadRow} ->
-            case sql_stream_store_actors_fold:directory(Messages) of
-                {error, {fold_failed, Ref}} ->
-                    case write_poison(State, maps:get(id, State), <<"fold_failed">>, Ref) of
-                        {ok, _} ->
-                            {stop, {fold_failed, Ref}};
-                        Other ->
-                            {stop, {poison_failed, Other}}
-                    end;
-                {error, Reason} ->
-                    {stop, Reason};
-                {ok, Directory} ->
-                    ok = write_bound(State, HadRow, Directory, Tip),
-                    {ok, State#{
-                        directory => Directory,
-                        release_ids => quarantined_ids(Directory)
-                    }}
-            end
+        {ok, Directory, Tip, HadRow} ->
+            ok = write_bound(State, HadRow, Directory, Tip),
+            {ok, State#{
+                directory => Directory,
+                release_ids => quarantined_ids(Directory)
+            }}
     end.
 
 seeded_finish(State) ->

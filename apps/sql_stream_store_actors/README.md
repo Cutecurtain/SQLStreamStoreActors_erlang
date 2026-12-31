@@ -10,7 +10,7 @@ This comes in with whichever actors package you depend on. You do not usually li
 
 ```erlang
 {deps, [
-    {sql_stream_store_actors, "1.2.5"}
+    {sql_stream_store_actors, "1.3.0"}
 ]}.
 ```
 
@@ -45,7 +45,7 @@ Decide returns facts. `handle_event({Type, Body}, State) -> State` applies them.
 
 1.2.0 is a boot version. It has no `.appup`. A node on 1.1.0 or 1.0.0 cannot relup to it. Restart onto 1.2.0. Store and crypto 1.0.0 have no upgrade support. That arrived in their 1.1.0, and that version is itself a boot version with no `.appup`. A complex actors appup cannot relup those applications, so 1.1.1 cannot carry this dependency change.
 
-1.2.1 must not be used. 1.2.5 patches 1.2.0, 1.2.1, 1.2.2, 1.2.3, and 1.2.4. It does not restart the application. `sql_stream_store_actors.appup` uses `sql_stream_store_actors_appup:upgrade/0` on the way up and `downgrade/0` on the way down. The Extra is `{sql_stream_store_actors, upgrade}`. That refreshes the cached callbacks and does not call your `code_change`. Your `code_change` still runs for `sys:change_code` with your own Extra, and for an appup that updates your module, on a gen_server or a gen_statem. On a supervisor it does not. The shell is not the registered process. A child spec lists the shell and your module. A supervisor child also lists `sql_stream_store_actors_tree`. A hand-written spec whose start module is `sql_stream_store_actors` is still found, because the patch updates that module.
+1.2.1 must not be used. 1.3.0 upgrades 1.2.5 and 1.2.0. It does not restart the application. `sql_stream_store_actors.appup` uses `sql_stream_store_actors_appup:upgrade/0` on the way up and `downgrade/0` on the way down. The Extra is `{sql_stream_store_actors, upgrade}`. That refreshes the cached callbacks and does not call your `code_change`. Your `code_change` still runs for `sys:change_code` with your own Extra, and for an appup that updates your module, on a gen_server or a gen_statem. On a supervisor it does not. The shell is not the registered process. A child spec lists the shell and your module. A supervisor child also lists `sql_stream_store_actors_tree`. A hand-written spec whose start module is `sql_stream_store_actors` is still found, because the patch updates that module.
 
 The shell implements `format_status/1` and legacy `format_status/2`. OTP calls the shell. If your module exports `format_status`, the shell calls it with your domain as `state`. If it does not, the default hides domain state and the last message.
 
@@ -100,6 +100,10 @@ ok = sql_stream_store_actors:close_child(Sup, <<"counter-1">>).
 `shred_tree/2` calls `sql_stream_store_crypto:crypto_shred/2`. Children first, then this stream. A failure leaves the parent readable. A second call is `ok`. It does not append `child_closed`. The next start of the parent does, if the parent key is still there. A start whose own key is gone returns `{error, shredded}` and does not fold. A process that is already running is not stopped. An append after shred creates a new key. The old events stay unreadable, and the next start fails as `decrypt_failed`, not `shredded`.
 
 `register` and `lease_ms` have defaults. The lease is a minute. A challenger waits that long before `taken_over`. The owner does not append to stay alive. `renew_ms` is ignored.
+
+Boot reads the stream in pages and applies each page before the next read. The page is not kept. The default page is 256 messages. Set `page_size` in the `sql_stream_store_actors` application environment to change the node default. The same key in the start map overrides it for that actor. A child started by the library uses the parent's page size. The value must be an integer from 1 through 10000. Anything else fails the start with `{error, {bad_page_size, page_size}}`. The error names the field and does not include the value.
+
+The domain stream is still read from version 0. There is no snapshot. The pages only bound how many messages are held while that read runs. The directory read still starts at the cursor. Claim still uses the version read before the fold. An append during that fold makes the claim fail with `wrong_expected_version`, and the start stops. The next start reads again.
 
 ## HAL and HTTP
 

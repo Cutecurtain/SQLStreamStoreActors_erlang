@@ -86,7 +86,14 @@
     static_children_open_once/1,
     one_for_all_restarts_the_sibling/1,
     one_for_one_leaves_the_sibling/1,
-    simple_one_for_one_writes_nothing/1
+    simple_one_for_one_writes_nothing/1,
+    replay_across_pages_keeps_state/1,
+    replay_page_boundaries/1,
+    replay_page_size_one/1,
+    page_size_option_overrides_env/1,
+    bad_page_size_rejected_without_value/1,
+    write_during_replay_is_wrong_expected_version/1,
+    replay_peak_memory_does_not_follow_length/1
 ]).
 
 all() ->
@@ -159,7 +166,14 @@ all() ->
         static_children_open_once,
         one_for_all_restarts_the_sibling,
         one_for_one_leaves_the_sibling,
-        simple_one_for_one_writes_nothing
+        simple_one_for_one_writes_nothing,
+        replay_across_pages_keeps_state,
+        replay_page_boundaries,
+        replay_page_size_one,
+        page_size_option_overrides_env,
+        bad_page_size_rejected_without_value,
+        write_during_replay_is_wrong_expected_version,
+        replay_peak_memory_does_not_follow_length
     ].
 
 init_per_testcase(_Case, Config) ->
@@ -526,19 +540,15 @@ patch_appup_names_every_module(Config) ->
 patch_appup_file_matches_upgrade(Config) ->
     _ = ?config(world, Config),
     {ok, [{Vsn, Up, Down}]} = file:consult(appup_path()),
-    "1.2.5" = Vsn,
+    "1.3.0" = Vsn,
     Instructions = sql_stream_store_actors_appup:upgrade(),
     Downgrade = sql_stream_store_actors_appup:downgrade(),
     true = lists:member({"1.2.0", Instructions}, Up),
-    true = lists:member({"1.2.1", Instructions}, Up),
-    true = lists:member({"1.2.2", Instructions}, Up),
-    true = lists:member({"1.2.3", Instructions}, Up),
-    true = lists:member({"1.2.4", Instructions}, Up),
+    true = lists:member({"1.2.5", Instructions}, Up),
     true = lists:member({"1.2.0", Downgrade}, Down),
-    true = lists:member({"1.2.1", Downgrade}, Down),
-    true = lists:member({"1.2.2", Downgrade}, Down),
-    true = lists:member({"1.2.3", Downgrade}, Down),
-    true = lists:member({"1.2.4", Downgrade}, Down).
+    true = lists:member({"1.2.5", Downgrade}, Down),
+    false = lists:keymember(restart_new_emulator, 1, Instructions),
+    false = lists:keymember(restart_new_emulator, 1, Downgrade).
 
 %% Upgrade must load the new runtime before the handler starts
 %% wrapping. Otherwise the old runtime stores `{domain, Domain}`.
@@ -553,7 +563,7 @@ appup_loads_runtime_before_handler(Config) ->
     DownRuntime = index_of_load(sql_stream_store_actors_runtime, Down),
     true = DownHandler < DownRuntime.
 
-%% A live 1.2.3 actor must survive a relup to 1.2.5. Fold must stay
+%% A live 1.2.5 actor must survive a relup to 1.3.0. Fold must stay
 %% the bare domain, not `{domain, Domain}`.
 relup_from_1_2_3_keeps_active_actor(Config) ->
     case code:ensure_loaded(sql_stream_store_in_memory_store) of
@@ -566,7 +576,7 @@ relup_from_1_2_3_keeps_active_actor(Config) ->
 relup_from_1_2_3(Config) ->
     Priv = ?config(priv_dir, Config),
     Old = filename:join(Priv, "actors-1.2.3"),
-    ok = compile_actors_tag("v1.2.3", Old),
+    ok = compile_actors_tag("v1.2.5", Old),
     Paths = peer_paths(Old),
     {ok, Peer, _Node} = peer:start_link(#{
         connection => standard_io,
@@ -1747,7 +1757,7 @@ start_peer_actor(Peer, #{store := Store, cursor := Cursor}) ->
     {ok, Pid} = peer:call(Peer, sql_stream_store_actors, start_link, [#{
         store => Store,
         cursor => Cursor,
-        id => <<"relup-1.2.3">>,
+        id => <<"relup-1.2.5">>,
         module => actors_edge,
         register => none
     }]),
@@ -1776,3 +1786,154 @@ apply_instruction(Peer, {update, Mod, {advanced, Extra}, _, _, _}) ->
                 ok
         end
     end, Pids).
+
+%% More events than several default pages. Restart must land on the
+%% same fold as a stream that never crossed a page.
+replay_across_pages_keeps_state(Config) ->
+    World = world(Config),
+    Store = store(World),
+    Id = <<"replay-pages">>,
+    ok = fill_n(Store, Id, 600),
+    {ok, Pid} = actors_ct:start(World, #{id => Id, module => actors_edge, register => none}),
+    600 = sql_stream_store_actors:fold(Pid),
+    ok = sql_stream_store_actors:close(Pid).
+
+replay_page_boundaries(Config) ->
+    World = world(Config),
+    Store = store(World),
+    lists:foreach(fun(Count) ->
+        Id = iolist_to_binary(io_lib:format("replay-~b", [Count])),
+        ok = fill_n(Store, Id, Count),
+        {ok, Pid} = actors_ct:start(World, #{id => Id, module => actors_edge, register => none}),
+        Count = sql_stream_store_actors:fold(Pid),
+        ok = sql_stream_store_actors:close(Pid)
+    end, [0, 256, 257]).
+
+replay_page_size_one(Config) ->
+    World = world(Config),
+    Store = store(World),
+    Id = <<"replay-one">>,
+    ok = fill_n(Store, Id, 5),
+    {ok, Pid} = actors_ct:start(World, #{
+        id => Id, module => actors_edge, register => none, page_size => 1
+    }),
+    5 = sql_stream_store_actors:fold(Pid),
+    ok = sql_stream_store_actors:close(Pid).
+
+page_size_option_overrides_env(Config) ->
+    World = actors_ct:trace(world(Config)),
+    Store = store(World),
+    ok = application:set_env(sql_stream_store_actors, page_size, 2),
+    try
+        Id = <<"page-override">>,
+        ok = fill_n(inner(World), Id, 8),
+        {ok, Pid} = actors_ct:start(World, #{
+            id => Id, module => actors_edge, register => none, page_size => 7
+        }),
+        8 = sql_stream_store_actors:fold(Pid),
+        Counts = [Count || {read_stream_forwards, Stream, _, Count, _} <- actors_trace:calls(Store),
+                           Stream =:= Id],
+        true = Counts =/= [],
+        true = lists:all(fun(Count) -> Count =:= 7 end, Counts),
+        ok = sql_stream_store_actors:close(Pid),
+        Id2 = <<"page-env">>,
+        ok = fill_n(inner(World), Id2, 5),
+        Before = length(actors_trace:calls(Store)),
+        {ok, Pid2} = actors_ct:start(World, #{id => Id2, module => actors_edge, register => none}),
+        Counts2 = [Count || {read_stream_forwards, Stream, _, Count, _} <-
+                                lists:nthtail(Before, actors_trace:calls(Store)),
+                            Stream =:= Id2],
+        true = lists:all(fun(Count) -> Count =:= 2 end, Counts2),
+        ok = sql_stream_store_actors:close(Pid2)
+    after
+        application:unset_env(sql_stream_store_actors, page_size)
+    end.
+
+bad_page_size_rejected_without_value(Config) ->
+    World = world(Config),
+    lists:foreach(fun(Bad) ->
+        {error, Reason} = actors_ct:start(World, #{
+            id => <<"bad-page">>, module => actors_edge, register => none, page_size => Bad
+        }),
+        {bad_page_size, page_size} = Reason,
+        false = contains_value(Reason, Bad)
+    end, [0, 10001, -1, not_an_integer]),
+    ok = application:set_env(sql_stream_store_actors, page_size, 0),
+    try
+        {error, {bad_page_size, page_size}} = actors_ct:start(World, #{
+            id => <<"bad-env-page">>, module => actors_edge, register => none
+        })
+    after
+        application:unset_env(sql_stream_store_actors, page_size)
+    end.
+
+write_during_replay_is_wrong_expected_version(Config) ->
+    World = actors_ct:trace(world(Config)),
+    Store = store(World),
+    Id = <<"replay-race">>,
+    ok = fill_n(inner(World), Id, 4),
+    ok = actors_trace:append_on_forward(Store, Id),
+    {error, wrong_expected_version} = actors_ct:start(World, #{
+        id => Id, module => actors_edge, register => none, page_size => 2
+    }),
+    undefined = global:whereis_name(Id).
+
+%% Peak growth while restarting a longer stream stays close to the
+%% shorter restart. Holding the whole stream would grow with length.
+replay_peak_memory_does_not_follow_length(Config) ->
+    World = world(Config),
+    Store = store(World),
+    Short = peak_restart(World, Store, <<"mem-short">>, 400),
+    Long = peak_restart(World, Store, <<"mem-long">>, 1600),
+    true = Long < (Short * 3) + (4 * 1024 * 1024).
+
+peak_restart(World, Store, Id, Count) ->
+    ok = fill_n(Store, Id, Count),
+    erlang:garbage_collect(),
+    Before = erlang:memory(total),
+    Parent = self(),
+    Sampler = spawn(fun() -> sample_peak(Parent, Before) end),
+    {ok, Pid} = actors_ct:start(World, #{
+        id => Id, module => actors_edge, register => none, page_size => 16
+    }),
+    Count = sql_stream_store_actors:fold(Pid),
+    Sampler ! {stop, self()},
+    Peak = receive
+        {peak, N} -> N
+    after 5000 ->
+        ct:fail(peak_sample_timeout)
+    end,
+    ok = sql_stream_store_actors:close(Pid),
+    max(0, Peak - Before).
+
+sample_peak(Parent, Peak) ->
+    Now = erlang:memory(total),
+    Peak1 = max(Peak, Now),
+    receive
+        {stop, From} ->
+            From ! {peak, Peak1}
+    after 2 ->
+        sample_peak(Parent, Peak1)
+    end.
+
+fill_n(_Store, _Id, 0) ->
+    ok;
+fill_n(Store, Id, Count) ->
+    fill_n(Store, Id, 1, Count, ?EXPECTED_VERSION_NO_STREAM).
+
+fill_n(_Store, _Id, _Next, 0, _Expected) ->
+    ok;
+fill_n(Store, Id, Next, Left, Expected) ->
+    Batch = min(Left, 100),
+    Events = [{<<"n">>, #{<<"n">> => Next + I - 1}} || I <- lists:seq(1, Batch)],
+    case sql_stream_store_actors_io:append_many(Store, Id, Expected, Events) of
+        {ok, #append_result{current_version = Version}} ->
+            fill_n(Store, Id, Next + Batch, Left - Batch, Version);
+        {error, Reason} ->
+            error({fill, Reason})
+    end.
+
+contains_value(Term, Value) ->
+    Text = lists:flatten(io_lib:format("~p", [Term])),
+    Shown = lists:flatten(io_lib:format("~p", [Value])),
+    string:find(Text, Shown) =/= nomatch.

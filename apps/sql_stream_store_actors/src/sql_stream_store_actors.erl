@@ -207,16 +207,23 @@ shred_tree(Store, Id) when is_binary(Id) ->
 -spec shred_tree(sql_stream_store:store(), binary(), fun((sql_stream_store:store(), binary()) -> ok | {error, term()})) ->
     ok | {error, term()}.
 shred_tree(Store, Id, Shred) when is_binary(Id), is_function(Shred, 2) ->
-    case sql_stream_store_actors_io:read_forwards(Store, Id, 0) of
-        {error, shredded} ->
-            Shred(Store, Id);
+    case sql_stream_store_actors_io:page_size(#{}) of
         {error, _} = Error ->
             Error;
-        {ok, Messages, _Tip} ->
-            case sql_stream_store_actors_fold:directory(Messages) of
-                {error, {fold_failed, _}} = Error ->
+        {ok, Page} ->
+            case sql_stream_store_actors_io:fold_forwards(
+                Store,
+                Id,
+                0,
+                Page,
+                fun(Ms, Directory) -> sql_stream_store_actors_fold:directory(Ms, Directory) end,
+                #{}
+            ) of
+                {error, shredded} ->
+                    Shred(Store, Id);
+                {error, _} = Error ->
                     Error;
-                {ok, Directory} ->
+                {ok, Directory, _Tip} ->
                     shred_children(Store, child_ids(Directory), Shred, Id)
             end
     end.
