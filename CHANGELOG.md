@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.0
+
+- Boot replay applies one read page and drops it. The default page is 256. `page_size` in the application environment sets the node default. The same key on `start_link/1` overrides that actor. A child started by the library uses the parent's page size.
+- A `page_size` that is not an integer from 1 through 10000 fails the start with `{bad_page_size, page_size}`. The error does not include the value.
+- `notify_committed/3`, `read_committed/2`, and `shred_tree/3` use the same page fold. They do not collect the rest of the stream.
+- Claim still uses the version read before the fold. A write during replay still stops the start with `wrong_expected_version`. There is no catch-up and no domain snapshot. The domain stream is still read from version 0.
+- `.appup` from 1.2.5 and from 1.2.0, up and down. Runtime is loaded before the handler on the way up.
+
 ## 1.2.5
 
 - Patch appup loads `sql_stream_store_actors_runtime` before updating the handler, so an older runtime never receives `{domain, Domain}`. Downgrade updates the handler first.

@@ -13,8 +13,10 @@
 
 -export([
     tail/2,
-    read_forwards/3,
-    latest_claim/2,
+    fold_forwards/6,
+    first_forwards/4,
+    page_size/1,
+    latest_claim/3,
     append/5,
     append_with_id/6,
     append_many/4,
@@ -25,6 +27,7 @@
 ]).
 
 -define(PAGE, 256).
+-define(PAGE_MAX, 10000).
 
 -spec tail(sql_stream_store:store(), binary()) ->
     {ok, not_found | empty | {version_only, integer()} | {message, #stream_message{}}} | {error, term()}.
@@ -51,15 +54,65 @@ tail(Store, Id) ->
             Error
     end.
 
--spec read_forwards(sql_stream_store:store(), binary(), integer()) ->
-    {ok, [#stream_message{}], not_found | empty | {integer(), integer()}} | {error, term()}.
-read_forwards(Store, Id, From) when is_integer(From) ->
-    collect(Store, Id, From, []).
+%% Per-actor `page_size` wins over the application environment.
+%% Missing both is 256. A bad value names the field and not the value.
+-spec page_size(map()) -> {ok, pos_integer()} | {error, {bad_page_size, page_size}}.
+page_size(Opts) when is_map(Opts) ->
+    case maps:find(page_size, Opts) of
+        {ok, Value} ->
+            check_page(Value);
+        error ->
+            case application:get_env(sql_stream_store_actors, page_size) of
+                undefined ->
+                    {ok, ?PAGE};
+                {ok, Value} ->
+                    check_page(Value)
+            end
+    end.
 
--spec latest_claim(sql_stream_store:store(), binary()) ->
+check_page(N) when is_integer(N), N >= 1, N =< ?PAGE_MAX ->
+    {ok, N};
+check_page(_) ->
+    {error, {bad_page_size, page_size}}.
+
+%% Apply each page and drop it. The callback sees one page, never the
+%% rest of the stream. `From` is a stream version.
+-spec fold_forwards(
+    sql_stream_store:store(),
+    binary(),
+    integer(),
+    pos_integer(),
+    fun(([ #stream_message{} ], term()) -> {ok, term()} | {halt, term()} | {error, term()}),
+    term()
+) ->
+    {ok, term(), not_found | empty | {integer(), integer()}} | {error, term()}.
+fold_forwards(Store, Id, From, Page, Fun, Acc)
+    when is_integer(From), is_integer(Page), Page >= 1, is_function(Fun, 2) ->
+    fold_pages(Store, Id, From, Page, Fun, Acc, undefined).
+
+%% First message at or after `From`, without reading the rest.
+-spec first_forwards(sql_stream_store:store(), binary(), integer(), pos_integer()) ->
     {ok, none | #stream_message{}} | {error, term()}.
-latest_claim(Store, Id) ->
-    scan_claim(Store, Id, ?STREAM_VERSION_END).
+first_forwards(Store, Id, From, Page) when is_integer(From), is_integer(Page), Page >= 1 ->
+    case sql_stream_store:read_stream_forwards(Store, Id, From, Page, true) of
+        {error, _} = Error ->
+            Error;
+        {ok, #read_stream_page{status = stream_not_found}} ->
+            {ok, none};
+        {ok, #read_stream_page{messages = [Message | _]}} ->
+            {ok, Message};
+        {ok, #read_stream_page{messages = [], is_end = true}} ->
+            {ok, none};
+        {ok, #read_stream_page{messages = [], is_end = false, next_stream_version = Next}} ->
+            first_forwards(Store, Id, Next, Page);
+        {ok, Other} ->
+            {error, {bad_page, Other}}
+    end.
+
+-spec latest_claim(sql_stream_store:store(), binary(), pos_integer()) ->
+    {ok, none | #stream_message{}} | {error, term()}.
+latest_claim(Store, Id, Page) when is_integer(Page), Page >= 1 ->
+    scan_claim(Store, Id, ?STREAM_VERSION_END, Page).
 
 -spec append(sql_stream_store:store(), binary(), integer(), binary(), term()) ->
     {ok, #append_result{}} | {error, term()}.
@@ -110,40 +163,57 @@ encode(Term) ->
 decode(Bin) when is_binary(Bin) ->
     json:decode(Bin).
 
-collect(Store, Id, From, Acc) ->
-    case sql_stream_store:read_stream_forwards(Store, Id, From, ?PAGE, true) of
+fold_pages(Store, Id, From, Page, Fun, Acc, Last) ->
+    case sql_stream_store:read_stream_forwards(Store, Id, From, Page, true) of
         {error, shredded} = Error ->
             Error;
         {ok, #read_stream_page{status = stream_not_found}} ->
-            {ok, lists:reverse(Acc), not_found};
+            {ok, Acc, not_found};
         {ok, #read_stream_page{messages = [], is_end = false}} ->
             {error, {empty_page, Id}};
         {ok, #read_stream_page{messages = Ms, is_end = false, next_stream_version = Next}} ->
-            collect(Store, Id, Next, lists:reverse(Ms, Acc));
+            case Fun(Ms, Acc) of
+                {ok, Acc1} ->
+                    fold_pages(Store, Id, Next, Page, Fun, Acc1, last_message(Ms, Last));
+                {halt, Acc1} ->
+                    {ok, Acc1, tip(last_message(Ms, Last), undefined, undefined)};
+                {error, _} = Error ->
+                    Error
+            end;
         {ok, #read_stream_page{
             messages = Ms,
             is_end = true,
             last_stream_version = LastVersion,
             last_stream_position = LastPosition
         }} ->
-            All = lists:reverse(lists:reverse(Ms, Acc)),
-            {ok, All, tip(All, LastVersion, LastPosition)};
+            case Fun(Ms, Acc) of
+                {ok, Acc1} ->
+                    {ok, Acc1, tip(last_message(Ms, Last), LastVersion, LastPosition)};
+                {halt, Acc1} ->
+                    {ok, Acc1, tip(last_message(Ms, Last), LastVersion, LastPosition)};
+                {error, _} = Error ->
+                    Error
+            end;
         {ok, Other} ->
             {error, {bad_page, Other}};
         {error, _} = Error ->
             Error
     end.
 
-tip([], LastVersion, LastPosition) when is_integer(LastVersion), is_integer(LastPosition) ->
-    {LastVersion, LastPosition};
-tip([], _, _) ->
-    empty;
-tip(Messages, _, _) ->
-    Last = lists:last(Messages),
-    {Last#stream_message.stream_version, Last#stream_message.position}.
+last_message([], Last) ->
+    Last;
+last_message(Messages, _Last) ->
+    lists:last(Messages).
 
-scan_claim(Store, Id, From) ->
-    case sql_stream_store:read_stream_backwards(Store, Id, From, ?PAGE, false) of
+tip(undefined, LastVersion, LastPosition) when is_integer(LastVersion), is_integer(LastPosition) ->
+    {LastVersion, LastPosition};
+tip(undefined, _, _) ->
+    empty;
+tip(#stream_message{stream_version = Version, position = Position}, _, _) ->
+    {Version, Position}.
+
+scan_claim(Store, Id, From, Page) ->
+    case sql_stream_store:read_stream_backwards(Store, Id, From, Page, false) of
         {ok, #read_stream_page{status = stream_not_found}} ->
             {ok, none};
         {ok, #read_stream_page{messages = [], is_end = true}} ->
@@ -157,7 +227,7 @@ scan_claim(Store, Id, From) ->
                 none when End ->
                     {ok, none};
                 none ->
-                    scan_claim(Store, Id, Next)
+                    scan_claim(Store, Id, Next, Page)
             end;
         {error, shredded} = Error ->
             Error;

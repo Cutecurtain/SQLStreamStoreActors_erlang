@@ -6,7 +6,7 @@ This file does not change `actor_supervisor_cursor`. One row per supervisor. No 
 
 ## Cursor, unchanged
 
-The directory read is still the cursor-bounded forward read. The domain read is still a separate forward read from version 0. `state_read_from_zero_directory_from_cursor` is that split. A forced cursor past an open child still skips that child. A missing cursor row still reads the directory from 0. A lying cursor, first message version less than the stored version, still re-reads from 0.
+The directory read is still the cursor-bounded forward read. The domain read is still a separate forward read from version 0. There is no domain snapshot. Replay applies one page and drops it. The page size bounds memory. It does not skip the domain read from 0. `state_read_from_zero_directory_from_cursor` is that split. A forced cursor past an open child still skips that child. A missing cursor row still reads the directory from 0. A lying cursor, first message version less than the stored version, still re-reads from 0.
 
 The bound is still the oldest open or quarantined child's `open_version` and `open_position`, from `child_opened`. No open or quarantined child, and a tip at version `>= 0`, still stores `last version + 1` and the last position. Insert of a duplicate, or `{ok, 0}` from a missing `streams` row, is still ok. Those are not errors. `update_cursor` of a version that is not greater than the stored version still writes nothing.
 
