@@ -75,6 +75,7 @@
     open_child_start/1,
     has_call/1,
     with_domain/1,
+    drop_legacy_domain_table/0,
     format_status/1,
     format_status/2,
     format_handler_status/1,
@@ -119,12 +120,19 @@ handler_state(#{manager := Manager}) when is_pid(Manager) ->
 %% The copy stays in this process. It is not a named table.
 -spec with_domain(map()) -> map().
 with_domain(State) ->
-    try handler_state(State) of
-        Domain ->
-            State#{domain => Domain}
-    catch
-        _:_ ->
-            State
+    Domain = handler_state(State),
+    State#{domain => Domain}.
+
+%% 1.2.1 kept domain copies in this public table. A relup from that
+%% unpublished release must drop the table if it is still present.
+-spec drop_legacy_domain_table() -> ok.
+drop_legacy_domain_table() ->
+    case ets:info(sql_stream_store_actors_domain) of
+        undefined ->
+            ok;
+        _ ->
+            ets:delete(sql_stream_store_actors_domain),
+            ok
     end.
 
 %% OTP 25+ calls `format_status/1` with a map. The shell state is the

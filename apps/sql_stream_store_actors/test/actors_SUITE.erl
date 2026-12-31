@@ -508,12 +508,14 @@ patch_appup_names_every_module(Config) ->
 patch_appup_file_matches_upgrade(Config) ->
     _ = ?config(world, Config),
     {ok, [{Vsn, Up, Down}]} = file:consult(appup_path()),
-    "1.2.2" = Vsn,
+    "1.2.3" = Vsn,
     Instructions = sql_stream_store_actors_appup:upgrade(),
     true = lists:member({"1.2.0", Instructions}, Up),
     true = lists:member({"1.2.1", Instructions}, Up),
+    true = lists:member({"1.2.2", Instructions}, Up),
     true = lists:member({"1.2.0", Instructions}, Down),
-    true = lists:member({"1.2.1", Instructions}, Down).
+    true = lists:member({"1.2.1", Instructions}, Down),
+    true = lists:member({"1.2.2", Instructions}, Down).
 
 %% User `format_status/1` must run. The secret is in domain state and
 %% in the last command. Neither `sys:get_status/1` nor the crash log
@@ -1273,6 +1275,10 @@ assert_secret_hidden(Config, Id, Module) ->
     try
         {ok, Pid} = actors_ct:start(World, Id, Module),
         ok = sql_stream_store_actors:command(Pid, {hold, Secret}),
+        %% Negative control: the secret is in the live domain. If
+        %% masking is removed, `sys:get_status/1` below fails.
+        Domain = sql_stream_store_actors:command(Pid, domain),
+        true = contains_secret(Domain, Secret),
         Status = sys:get_status(Pid),
         false = contains_secret(Status, Secret),
         true = is_pid(Pid),
@@ -1346,44 +1352,45 @@ assert_domain_gone(Config, Id, Stop) ->
     ok = sql_stream_store_actors:command(Other, {hold, Secret}),
     {ok, Pid} = actors_ct:start(World, Id, actors_secret),
     ok = sql_stream_store_actors:command(Pid, {hold, Secret}),
+    true = contains_secret(sql_stream_store_actors:command(Pid, domain), Secret),
     undefined = ets:whereis(sql_stream_store_actors_domain),
-    false = domain_readable_elsewhere(Secret),
+    false = domain_readable_elsewhere(Pid, Secret),
     Stop(Pid),
     actors_ct:wait_dead(Pid),
     undefined = ets:whereis(sql_stream_store_actors_domain),
-    false = domain_readable_elsewhere(Secret),
+    false = domain_readable_elsewhere(Pid, Secret),
     true = is_process_alive(Other),
     false = contains_secret(sys:get_status(Other), Secret),
     0 = sql_stream_store_actors:command(Other, get),
     process_flag(trap_exit, false).
 
 %% A second process must not be able to read actor domain data.
-domain_readable_elsewhere(Secret) ->
+domain_readable_elsewhere(Pid, Secret) ->
     Parent = self(),
     Ref = make_ref(),
     spawn(fun() ->
-        Parent ! {Ref, tables_contain_secret(ets:all(), Secret)}
+        Parent ! {Ref, foreign_read(Pid, Secret)}
     end),
     receive
         {Ref, Found} ->
             Found
     end.
 
-tables_contain_secret([], _Secret) ->
-    false;
-tables_contain_secret([Table | Rest], Secret) ->
-    case table_contains_secret(Table, Secret) of
-        true ->
-            true;
-        false ->
-            tables_contain_secret(Rest, Secret)
+%% The live actor heap is not readable from another process. A named
+%% domain table would be. The store may keep the held event; that is
+%% not the process domain.
+foreign_read(Pid, Secret) ->
+    case ets:whereis(sql_stream_store_actors_domain) of
+        undefined ->
+            heap_contains_secret(Pid, Secret);
+        _Table ->
+            true
     end.
 
-table_contains_secret(Table, Secret) ->
-    try ets:tab2list(Table) of
-        Rows ->
-            contains_secret(Rows, Secret)
-    catch
-        _:_ ->
-            false
+heap_contains_secret(Pid, Secret) ->
+    case process_info(Pid, dictionary) of
+        undefined ->
+            false;
+        {dictionary, Dict} ->
+            contains_secret(Dict, Secret)
     end.

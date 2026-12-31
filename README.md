@@ -104,7 +104,7 @@ The cross-store check is separate. It runs one actor script on every store and c
 
 Store and crypto 1.0.0 have no upgrade support. That arrived in their 1.1.0, and that version has no `.appup` either. An actors appup cannot relup those applications. 1.1.1 cannot carry the dependency change.
 
-1.2.1 must not be used. 1.2.2 patches 1.2.0 and 1.2.1. `sql_stream_store_actors.appup` uses `sql_stream_store_actors_appup:upgrade/0` on the way up and `downgrade/0` on the way down. Do not restart the application for that patch. The Extra is `{sql_stream_store_actors, upgrade}`.
+1.2.1 must not be used. 1.2.3 patches 1.2.0, 1.2.1, and 1.2.2. `sql_stream_store_actors.appup` uses `sql_stream_store_actors_appup:upgrade/0` on the way up and `downgrade/0` on the way down. Do not restart the application for that patch. The Extra is `{sql_stream_store_actors, upgrade}`.
 
 # Publishing
 

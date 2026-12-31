@@ -77,6 +77,7 @@ terminate(_Reason, _State) ->
 
 %% Library patch. No user callback.
 code_change(_OldVsn, State, _Extra) ->
+    ok = sql_stream_store_actors_runtime:drop_legacy_domain_table(),
     {ok, State}.
 
 %% Keep the existing monitor. A second register only replaces the

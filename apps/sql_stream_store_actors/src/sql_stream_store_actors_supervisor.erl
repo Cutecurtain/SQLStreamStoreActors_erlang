@@ -437,6 +437,7 @@ format_status(Opt, StatusData) ->
 
 %% Not a user callback. Refreshes this process. Writes nothing.
 code_change(_OldVsn, State, _Extra) ->
+    ok = sql_stream_store_actors_runtime:drop_legacy_domain_table(),
     {ok, State}.
 
 %% In this process. The callback does not reply and does not return a

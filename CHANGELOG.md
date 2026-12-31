@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.3
+
+- `with_domain` no longer swallows a handler read failure. A failed read crashes instead of leaving a stale domain copy.
+- A relup from unpublished 1.2.1 deletes the leftover public table `sql_stream_store_actors_domain` if it still exists.
+- Tests put the secret back into the domain and fail if masking is removed.
+- Patch `.appup` from 1.2.0, 1.2.1, and 1.2.2. The Extra is `{sql_stream_store_actors, upgrade}`.
+
 ## 1.2.2
 
 - Do not use 1.2.1. That release kept actor domain data in a public ETS table, left entries behind after a normal stop, shutdown, or kill, and let any process read the plaintext domain.

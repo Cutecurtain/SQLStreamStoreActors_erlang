@@ -1,7 +1,7 @@
 %%%-------------------------------------------------------------------
 %% @doc Patch relup instructions. Not a boot upgrade.
 %% 1.2.0 has no `.appup`. A node on 1.1.0 or 1.0.0 cannot relup to it.
-%% 1.2.2 patches 1.2.0 and 1.2.1. Do not use 1.2.1. The `.appup`
+%% 1.2.3 patches 1.2.0, 1.2.1, and 1.2.2. Do not use 1.2.1. The `.appup`
 %% uses `upgrade/0` on the way up and `downgrade/0` on the way down.
 %% Do not restart the application for that patch.
 %% @end
