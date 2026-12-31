@@ -93,7 +93,12 @@
     page_size_option_overrides_env/1,
     bad_page_size_rejected_without_value/1,
     write_during_replay_is_wrong_expected_version/1,
-    replay_peak_memory_does_not_follow_length/1
+    replay_peak_memory_does_not_follow_length/1,
+    live_commit_order_matches_replay/1,
+    live_commit_across_page_matches_replay/1,
+    live_and_replay_agree_for_page_sizes/1,
+    appup_loads_io_before_runtime/1,
+    relup_downgrade_to_1_2_5_keeps_actor/1
 ]).
 
 all() ->
@@ -173,7 +178,12 @@ all() ->
         page_size_option_overrides_env,
         bad_page_size_rejected_without_value,
         write_during_replay_is_wrong_expected_version,
-        replay_peak_memory_does_not_follow_length
+        replay_peak_memory_does_not_follow_length,
+        live_commit_order_matches_replay,
+        live_commit_across_page_matches_replay,
+        live_and_replay_agree_for_page_sizes,
+        appup_loads_io_before_runtime,
+        relup_downgrade_to_1_2_5_keeps_actor
     ].
 
 init_per_testcase(_Case, Config) ->
@@ -562,6 +572,15 @@ appup_loads_runtime_before_handler(Config) ->
     DownHandler = index_of_update(sql_stream_store_actors_handler, Down),
     DownRuntime = index_of_load(sql_stream_store_actors_runtime, Down),
     true = DownHandler < DownRuntime.
+
+appup_loads_io_before_runtime(Config) ->
+    _ = ?config(world, Config),
+    Up = sql_stream_store_actors_appup:upgrade(),
+    Down = sql_stream_store_actors_appup:downgrade(),
+    true = index_of_load(sql_stream_store_actors_io, Up) <
+        index_of_load(sql_stream_store_actors_runtime, Up),
+    true = index_of_load(sql_stream_store_actors_io, Down) <
+        index_of_load(sql_stream_store_actors_runtime, Down).
 
 %% A live 1.2.5 actor must survive a relup to 1.3.0. Fold must stay
 %% the bare domain, not `{domain, Domain}`.
@@ -1772,8 +1791,17 @@ apply_upgrade_on(Peer, NewLib) ->
     ok.
 
 apply_instruction(Peer, {load_module, Mod, _, _, _}) ->
-    {module, Mod} = peer:call(Peer, code, load_file, [Mod]),
-    ok;
+    %% A second load needs the previous old code gone. Processes have
+    %% already been changed onto the current version.
+    _ = peer:call(Peer, code, soft_purge, [Mod]),
+    case peer:call(Peer, code, load_file, [Mod]) of
+        {module, Mod} ->
+            ok;
+        {error, not_purged} ->
+            true = peer:call(Peer, code, purge, [Mod]),
+            {module, Mod} = peer:call(Peer, code, load_file, [Mod]),
+            ok
+    end;
 apply_instruction(Peer, {update, Mod, {advanced, Extra}, _, _, _}) ->
     Pids = peer:call(Peer, erlang, processes, []),
     lists:foreach(fun(Pid) ->
@@ -1786,6 +1814,74 @@ apply_instruction(Peer, {update, Mod, {advanced, Extra}, _, _, _}) ->
                 ok
         end
     end, Pids).
+
+%% Three events in one commit. Order is the state. A reversed notify
+%% would leave the live process different from a restart.
+live_commit_order_matches_replay(Config) ->
+    order_roundtrip(world(Config), <<"order-page">>, 256, [<<"a">>, <<"b">>, <<"c">>]).
+
+%% page_size 2, three events, so the commit crosses a page.
+live_commit_across_page_matches_replay(Config) ->
+    order_roundtrip(world(Config), <<"order-split">>, 2, [<<"a">>, <<"b">>, <<"c">>]).
+
+live_and_replay_agree_for_page_sizes(Config) ->
+    World = world(Config),
+    lists:foreach(fun(Page) ->
+        Id = iolist_to_binary(io_lib:format("order-size-~b", [Page])),
+        order_roundtrip(World, Id, Page, [<<"a">>, <<"b">>, <<"c">>, <<"d">>])
+    end, [1, 2, 7, 256]).
+
+order_roundtrip(World, Id, Page, Tokens) ->
+    Opts = #{id => Id, module => actors_order, register => none, page_size => Page},
+    {ok, Pid} = actors_ct:start(World, Opts),
+    ok = sql_stream_store_actors:command(Pid, {push, Tokens}),
+    Live = sql_stream_store_actors:fold(Pid),
+    Tokens = Live,
+    ok = sql_stream_store_actors:close(Pid),
+    {ok, Pid2} = actors_ct:start(World, Opts#{reopen => true}),
+    Live = sql_stream_store_actors:fold(Pid2),
+    ok = sql_stream_store_actors:close(Pid2).
+
+relup_downgrade_to_1_2_5_keeps_actor(Config) ->
+    case code:ensure_loaded(sql_stream_store_in_memory_store) of
+        {module, sql_stream_store_in_memory_store} ->
+            relup_downgrade(Config);
+        {error, _} ->
+            {skip, "relup peer needs the in-memory store"}
+    end.
+
+relup_downgrade(Config) ->
+    Priv = ?config(priv_dir, Config),
+    Old = filename:join(Priv, "actors-downgrade-1.2.5"),
+    ok = compile_actors_tag("v1.2.5", Old),
+    Paths = peer_paths(Old),
+    {ok, Peer, _Node} = peer:start_link(#{
+        connection => standard_io,
+        args => lists:append([["-pa", Path] || Path <- Paths])
+    }),
+    try
+        World = peer:call(Peer, ?MODULE, start_local_world, []),
+        Pid = start_peer_actor(Peer, World),
+        ok = peer:call(Peer, sql_stream_store_actors, command, [Pid, {add, 2}]),
+        ok = apply_upgrade_on(Peer, code:lib_dir(sql_stream_store_actors)),
+        2 = peer:call(Peer, sql_stream_store_actors, fold, [Pid]),
+        ok = peer:call(Peer, sql_stream_store_actors, command, [Pid, {add, 3}]),
+        5 = peer:call(Peer, sql_stream_store_actors, fold, [Pid]),
+        ok = apply_downgrade_on(Peer, Old),
+        true = peer:call(Peer, erlang, is_process_alive, [Pid]),
+        5 = peer:call(Peer, sql_stream_store_actors, fold, [Pid]),
+        ok = peer:call(Peer, sql_stream_store_actors, command, [Pid, {add, 1}]),
+        6 = peer:call(Peer, sql_stream_store_actors, fold, [Pid])
+    after
+        peer:stop(Peer)
+    end.
+
+apply_downgrade_on(Peer, OldEbin) ->
+    true = peer:call(Peer, code, add_patha, [OldEbin]),
+    lists:foreach(fun(Instruction) ->
+        apply_instruction(Peer, Instruction)
+    end, sql_stream_store_actors_appup:downgrade()),
+    ok.
 
 %% More events than several default pages. Restart must land on the
 %% same fold as a stream that never crossed a page.
