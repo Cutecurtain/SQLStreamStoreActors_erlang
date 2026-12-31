@@ -39,6 +39,11 @@
     patch_modules_include_tree_shell_and_user/1,
     patch_appup_names_every_module/1,
     patch_appup_file_matches_upgrade/1,
+    legacy_domain_table_dropped_at_app_start/1,
+    legacy_domain_table_dropped_at_code_change/1,
+    drop_legacy_domain_table_survives_foreign_owner/1,
+    handler_state_error_is_not_stored_as_domain/1,
+    with_domain_keeps_last_copy_when_handler_gone/1,
     format_status_hides_secret_on_crash/1,
     format_status_default_hides_secret_on_crash/1,
     domain_gone_after_normal_stop/1,
@@ -105,6 +110,11 @@ all() ->
         patch_modules_include_tree_shell_and_user,
         patch_appup_names_every_module,
         patch_appup_file_matches_upgrade,
+        legacy_domain_table_dropped_at_app_start,
+        legacy_domain_table_dropped_at_code_change,
+        drop_legacy_domain_table_survives_foreign_owner,
+        handler_state_error_is_not_stored_as_domain,
+        with_domain_keeps_last_copy_when_handler_gone,
         format_status_hides_secret_on_crash,
         format_status_default_hides_secret_on_crash,
         domain_gone_after_normal_stop,
@@ -508,14 +518,113 @@ patch_appup_names_every_module(Config) ->
 patch_appup_file_matches_upgrade(Config) ->
     _ = ?config(world, Config),
     {ok, [{Vsn, Up, Down}]} = file:consult(appup_path()),
-    "1.2.3" = Vsn,
+    "1.2.4" = Vsn,
     Instructions = sql_stream_store_actors_appup:upgrade(),
     true = lists:member({"1.2.0", Instructions}, Up),
     true = lists:member({"1.2.1", Instructions}, Up),
     true = lists:member({"1.2.2", Instructions}, Up),
+    true = lists:member({"1.2.3", Instructions}, Up),
     true = lists:member({"1.2.0", Instructions}, Down),
     true = lists:member({"1.2.1", Instructions}, Down),
-    true = lists:member({"1.2.2", Instructions}, Down).
+    true = lists:member({"1.2.2", Instructions}, Down),
+    true = lists:member({"1.2.3", Instructions}, Down).
+
+%% A leftover public table from unpublished 1.2.1 must disappear when
+%% the application starts.
+legacy_domain_table_dropped_at_app_start(Config) ->
+    _ = ?config(world, Config),
+    create_legacy_domain_table(),
+    true = ets:info(sql_stream_store_actors_domain) =/= undefined,
+    ok = application:stop(sql_stream_store_actors),
+    {ok, _} = application:ensure_all_started(sql_stream_store_actors),
+    undefined = ets:info(sql_stream_store_actors_domain).
+
+%% The same leftover table must disappear on a library `code_change`.
+legacy_domain_table_dropped_at_code_change(Config) ->
+    World = world(Config),
+    {ok, Pid} = actors_ct:start(World, <<"legacy-code-change">>, actors_edge),
+    create_legacy_domain_table(),
+    true = ets:info(sql_stream_store_actors_domain) =/= undefined,
+    Extra = sql_stream_store_actors_runtime:library_extra(),
+    ok = sys:suspend(Pid),
+    ok = sys:change_code(Pid, sql_stream_store_actors_gen_server, v1, Extra),
+    ok = sys:resume(Pid),
+    undefined = ets:info(sql_stream_store_actors_domain),
+    true = is_process_alive(Pid).
+
+%% `ets:delete` raises `badarg` when another process owns the named
+%% table. Cleanup must return `ok` and must not raise.
+drop_legacy_domain_table_survives_foreign_owner(Config) ->
+    _ = ?config(world, Config),
+    Parent = self(),
+    Owner = spawn(fun() ->
+        _ = ets:new(sql_stream_store_actors_domain, [named_table, public, set]),
+        Parent ! {legacy_owner, self()},
+        receive
+            stop ->
+                ok
+        end
+    end),
+    receive
+        {legacy_owner, Owner} ->
+            ok
+    end,
+    true = ets:info(sql_stream_store_actors_domain) =/= undefined,
+    ok = sql_stream_store_actors_runtime:drop_legacy_domain_table(),
+    ok = sql_stream_store_actors_runtime:drop_legacy_domain_table(),
+    Owner ! stop,
+    true = actors_ct:wait_dead(Owner),
+    undefined = ets:info(sql_stream_store_actors_domain),
+    ok = sql_stream_store_actors_runtime:drop_legacy_domain_table().
+
+%% A missing handler makes `gen_event:call` return `{error, bad_module}`.
+%% That tuple must not become the domain copy or the fold reply.
+handler_state_error_is_not_stored_as_domain(Config) ->
+    World = world(Config),
+    {ok, Pid} = actors_ct:start(World, <<"handler-gone">>, actors_secret),
+    Secret = actors_secret:secret(),
+    ok = sql_stream_store_actors:command(Pid, {hold, Secret}),
+    Domain = sql_stream_store_actors:command(Pid, domain),
+    true = contains_secret(Domain, Secret),
+    #{manager := Manager, domain := Stored} = sys:get_state(Pid),
+    true = contains_secret(Stored, Secret),
+    ok = gen_event:delete_handler(
+        Manager, {sql_stream_store_actors_handler, behaviour}, kill
+    ),
+    Fold = try sql_stream_store_actors:fold(Pid) of
+        Reply ->
+            Reply
+    catch
+        _:_ ->
+            crashed
+    end,
+    false = Fold =:= {error, bad_module},
+    false = Fold =:= {error, {'EXIT', crashed}},
+    case is_process_alive(Pid) of
+        true ->
+            After = sys:get_state(Pid),
+            false = maps:get(domain, After, undefined) =:= {error, bad_module},
+            false = maps:get(domain, After, undefined) =:= {domain, {error, bad_module}};
+        false ->
+            ok
+    end.
+
+%% Events may already be saved when the refresh runs. A failed read
+%% must keep the last copy instead of crashing the caller.
+with_domain_keeps_last_copy_when_handler_gone(Config) ->
+    _ = ?config(world, Config),
+    Kept = #{kept => true},
+    #{domain := Kept} = sql_stream_store_actors_runtime:with_domain(#{
+        manager => self(),
+        domain => Kept
+    }),
+    try sql_stream_store_actors_runtime:with_domain(#{manager => self()}) of
+        Unexpected ->
+            error({with_domain_should_crash, Unexpected})
+    catch
+        _:_ ->
+            ok
+    end.
 
 %% User `format_status/1` must run. The secret is in domain state and
 %% in the last command. Neither `sys:get_status/1` nor the crash log
@@ -1394,3 +1503,20 @@ heap_contains_secret(Pid, Secret) ->
         {dictionary, Dict} ->
             contains_secret(Dict, Secret)
     end.
+
+create_legacy_domain_table() ->
+    case ets:info(sql_stream_store_actors_domain) of
+        undefined ->
+            ok;
+        _ ->
+            try ets:delete(sql_stream_store_actors_domain) of
+                _ ->
+                    ok
+            catch
+                _:_ ->
+                    ok
+            end
+    end,
+    undefined = ets:info(sql_stream_store_actors_domain),
+    _ = ets:new(sql_stream_store_actors_domain, [named_table, public, set]),
+    ok.

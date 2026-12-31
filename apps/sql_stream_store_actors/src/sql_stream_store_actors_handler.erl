@@ -45,8 +45,11 @@ handle_event(Messages, Handler) when is_list(Messages) ->
 handle_event(Message, Handler) ->
     {ok, apply_message(Message, Handler)}.
 
+%% Wrap the domain. `gen_event:call` returns `{error, bad_module}` or
+%% `{error, {'EXIT', Reason}}` when this handler is missing or has
+%% crashed. A bare domain may itself be `{error, _}`.
 handle_call(state, #{state := State} = Handler) ->
-    {ok, State, Handler};
+    {ok, {domain, State}, Handler};
 handle_call({code_change, OldVsn, Extra}, Handler) ->
     case change_events(OldVsn, Handler, Extra) of
         {ok, Events} ->

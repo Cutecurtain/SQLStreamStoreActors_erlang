@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.4
+
+- `drop_legacy_domain_table/0` is idempotent. A race, or a table owned by another process, does not raise `badarg`.
+- `handler_state/1` matches the `{error, ...}` that `gen_event:call` returns when the handler is missing or has crashed. That tuple is not stored as the domain.
+- After a successful append, a failed domain refresh keeps the last copy and still replies success. The events are already saved.
+- Patch `.appup` from 1.2.0, 1.2.1, 1.2.2, and 1.2.3. The Extra is `{sql_stream_store_actors, upgrade}`.
+
 ## 1.2.3
 
 - `with_domain` no longer swallows a handler read failure. A failed read crashes instead of leaving a stale domain copy.

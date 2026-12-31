@@ -111,27 +111,70 @@ append_facts(State, Events) when is_list(Events) ->
             append_user(State, Events)
     end.
 
+%% `gen_event:call` returns `{error, bad_module}` when the handler is
+%% missing, and `{error, {'EXIT', Reason}}` when it crashed. Those
+%% tuples are not the domain. The handler wraps a live domain as
+%% `{domain, Domain}` so a user state that is itself `{error, _}`
+%% still comes back.
 -spec handler_state(map()) -> term().
 handler_state(#{manager := Manager}) when is_pid(Manager) ->
-    gen_event:call(Manager, ?BEHAVIOUR_HANDLER, state, infinity).
+    case gen_event:call(Manager, ?BEHAVIOUR_HANDLER, state, infinity) of
+        {domain, Domain} ->
+            Domain;
+        {error, bad_module} ->
+            error({handler_state, bad_module});
+        {error, {'EXIT', Reason}} ->
+            error({handler_state, Reason});
+        {error, Reason} ->
+            error({handler_state, Reason});
+        Domain ->
+            %% A handler that has not been upgraded yet still returns
+            %% the bare domain. An `{error, _}` from that path is the
+            %% gen_event failure above, already matched.
+            Domain
+    end.
 
 %% Domain lives in the handler. Copy it into the shell state so
 %% `format_status` can read it after `terminate/1` stops the manager.
 %% The copy stays in this process. It is not a named table.
+%%
+%% Callers refresh this copy after `append_facts/2` has already saved
+%% the events. A failed read at that point must not crash the reply:
+%% the caller would believe the append failed. Keep the last copy.
+%% The handler EXIT stops the shell. On boot there is no last copy,
+%% so a failed read still crashes.
 -spec with_domain(map()) -> map().
 with_domain(State) ->
-    Domain = handler_state(State),
-    State#{domain => Domain}.
+    try handler_state(State) of
+        Domain ->
+            State#{domain => Domain}
+    catch
+        Class:Reason:Stack ->
+            case maps:is_key(domain, State) of
+                true ->
+                    State;
+                false ->
+                    erlang:raise(Class, Reason, Stack)
+            end
+    end.
 
 %% 1.2.1 kept domain copies in this public table. A relup from that
 %% unpublished release must drop the table if it is still present.
+%% `ets:delete` raises `badarg` if the table vanished between the
+%% check and the delete, or if another process owns it. Cleanup is
+%% best-effort and must not fail boot or `code_change`.
 -spec drop_legacy_domain_table() -> ok.
 drop_legacy_domain_table() ->
-    case ets:info(sql_stream_store_actors_domain) of
-        undefined ->
-            ok;
-        _ ->
-            ets:delete(sql_stream_store_actors_domain),
+    try
+        case ets:info(sql_stream_store_actors_domain) of
+            undefined ->
+                ok;
+            _ ->
+                ets:delete(sql_stream_store_actors_domain),
+                ok
+        end
+    catch
+        _:_ ->
             ok
     end.
 
