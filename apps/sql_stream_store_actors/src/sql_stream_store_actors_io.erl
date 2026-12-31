@@ -16,7 +16,9 @@
     fold_forwards/6,
     first_forwards/4,
     page_size/1,
+    latest_claim/2,
     latest_claim/3,
+    read_forwards/3,
     append/5,
     append_with_id/6,
     append_many/4,
@@ -108,6 +110,30 @@ first_forwards(Store, Id, From, Page) when is_integer(From), is_integer(Page), P
         {ok, Other} ->
             {error, {bad_page, Other}}
     end.
+
+%% Kept so a 1.2.5 runtime can still call this module while a relup
+%% has loaded the new io and not yet loaded the new runtime.
+-spec read_forwards(sql_stream_store:store(), binary(), integer()) ->
+    {ok, [#stream_message{}], not_found | empty | {integer(), integer()}} | {error, term()}.
+read_forwards(Store, Id, From) when is_integer(From) ->
+    case fold_forwards(
+        Store,
+        Id,
+        From,
+        ?PAGE,
+        fun(Ms, Acc) -> {ok, lists:reverse(Ms, Acc)} end,
+        []
+    ) of
+        {ok, Rev, Tip} ->
+            {ok, lists:reverse(Rev), Tip};
+        {error, _} = Error ->
+            Error
+    end.
+
+-spec latest_claim(sql_stream_store:store(), binary()) ->
+    {ok, none | #stream_message{}} | {error, term()}.
+latest_claim(Store, Id) ->
+    latest_claim(Store, Id, ?PAGE).
 
 -spec latest_claim(sql_stream_store:store(), binary(), pos_integer()) ->
     {ok, none | #stream_message{}} | {error, term()}.

@@ -6,7 +6,8 @@
 - A `page_size` that is not an integer from 1 through 10000 fails the start with `{bad_page_size, page_size}`. The error does not include the value.
 - `notify_committed/3`, `read_committed/2`, and `shred_tree/3` use the same page fold. They do not collect the rest of the stream.
 - Claim still uses the version read before the fold. A write during replay still stops the start with `wrong_expected_version`. There is no catch-up and no domain snapshot. The domain stream is still read from version 0.
-- `.appup` from 1.2.5 and from 1.2.0, up and down. Runtime is loaded before the handler on the way up.
+- `.appup` from 1.2.5 and from 1.2.0, up and down. Those are the supported upgrade paths. 1.2.1, 1.2.2, 1.2.3, and 1.2.4 were not published. `sql_stream_store_actors_io` is loaded before runtime, both ways. Runtime is loaded before the handler on the way up.
+- A commit of several events is notified in stream order. The previous page fold reversed that batch.
 
 ## 1.2.5
 

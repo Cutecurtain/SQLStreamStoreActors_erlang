@@ -1737,7 +1737,9 @@ notify_committed(State, Count, Version) ->
         fun(Ms, Acc) ->
             Keep = [Message || #stream_message{stream_version = V} = Message <- Ms,
                                V >= First, V =< Version],
-            Acc1 = Keep ++ Acc,
+            %% Pages arrive forward. Append this page after the pages
+            %% already kept, so the batch stays in stream order.
+            Acc1 = Acc ++ Keep,
             case lists:any(fun(#stream_message{stream_version = V}) -> V >= Version end, Ms) of
                 true ->
                     {halt, Acc1};
@@ -1747,8 +1749,7 @@ notify_committed(State, Count, Version) ->
         end,
         []
     ) of
-        {ok, Rev, _} ->
-            Batch = lists:reverse(Rev),
+        {ok, Batch, _} ->
             case length(Batch) of
                 Count ->
                     notify(State, Batch);

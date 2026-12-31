@@ -21,15 +21,17 @@
 -spec upgrade() -> [term()].
 upgrade() ->
     Extra = sql_stream_store_actors_runtime:library_extra(),
-    [load(sql_stream_store_actors_runtime)] ++
+    %% io before runtime. The new runtime calls fold_forwards/6.
+    [load(sql_stream_store_actors_io), load(sql_stream_store_actors_runtime)] ++
         [update(Mod, Extra) || Mod <- updated()] ++
         [load(Mod) || Mod <- loaded_rest()].
 
 -spec downgrade() -> [term()].
 downgrade() ->
     Extra = sql_stream_store_actors_runtime:library_extra(),
+    %% io before runtime. The 1.2.5 runtime calls read_forwards/3.
     [update(Mod, Extra) || Mod <- updated_handler_first()] ++
-        [load(sql_stream_store_actors_runtime)] ++
+        [load(sql_stream_store_actors_io), load(sql_stream_store_actors_runtime)] ++
         [load(Mod) || Mod <- loaded_rest()].
 
 updated() ->
@@ -67,7 +69,6 @@ loaded_rest() ->
         sql_stream_store_actors_cursor,
         sql_stream_store_actors_cursor_memory,
         sql_stream_store_actors_id,
-        sql_stream_store_actors_io,
         sql_stream_store_actors_appup
     ].
 
