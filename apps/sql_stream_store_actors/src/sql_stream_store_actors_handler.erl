@@ -34,8 +34,15 @@
     terminate/2,
     code_change/3,
     format_status/1,
-    format_status/2
+    format_status/2,
+    wraps_domain/0
 ]).
+
+%% Present from 1.2.5. Runtime uses this to tell a wrapped reply from
+%% a bare domain that happens to be `{domain, _}`.
+-spec wraps_domain() -> true.
+wraps_domain() ->
+    true.
 
 init(#{module := Module, state := State, drop := Drop}) when is_atom(Module), is_list(Drop) ->
     {ok, #{module => Module, state => State, drop => Drop}}.
@@ -50,6 +57,10 @@ handle_event(Message, Handler) ->
 %% crashed. A bare domain may itself be `{error, _}`.
 handle_call(state, #{state := State} = Handler) ->
     {ok, {domain, State}, Handler};
+%% A corrupt handler must crash the call. Do not fall through to
+%% `bad_request`, and do not put the handler map in the reason.
+handle_call(state, _Handler) ->
+    error(bad_handler_state);
 handle_call({code_change, OldVsn, Extra}, Handler) ->
     case change_events(OldVsn, Handler, Extra) of
         {ok, Events} ->

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.5
+
+- Patch appup loads `sql_stream_store_actors_runtime` before updating the handler, so an older runtime never receives `{domain, Domain}`. Downgrade updates the handler first.
+- Runtime accepts both a wrapped domain and a bare domain from a handler that has not been updated yet.
+- `drop_legacy_domain_table/0` logs a warning without table contents when deletion fails.
+- `handler_state/1` raises a sanitized reason. The raw handler crash is not kept.
+- Patch `.appup` from 1.2.0, 1.2.1, 1.2.2, 1.2.3, and 1.2.4. The Extra is `{sql_stream_store_actors, upgrade}`.
+
 ## 1.2.4
 
 - `drop_legacy_domain_table/0` is idempotent. A race, or a table owned by another process, does not raise `badarg`.

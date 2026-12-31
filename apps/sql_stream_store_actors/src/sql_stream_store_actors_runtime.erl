@@ -113,25 +113,55 @@ append_facts(State, Events) when is_list(Events) ->
 
 %% `gen_event:call` returns `{error, bad_module}` when the handler is
 %% missing, and `{error, {'EXIT', Reason}}` when it crashed. Those
-%% tuples are not the domain. The handler wraps a live domain as
-%% `{domain, Domain}` so a user state that is itself `{error, _}`
-%% still comes back.
+%% tuples are not the domain. The crash reason can contain domain or
+%% payload, so the error uses only a class atom.
+%%
+%% From 1.2.4 the handler wraps a live domain as `{domain, Domain}`.
+%% An older handler returns the bare domain, which may itself be
+%% `{domain, _}`. `wraps_domain/0` is the difference.
 -spec handler_state(map()) -> term().
 handler_state(#{manager := Manager}) when is_pid(Manager) ->
     case gen_event:call(Manager, ?BEHAVIOUR_HANDLER, state, infinity) of
         {domain, Domain} ->
-            Domain;
+            case handler_wraps_domain() of
+                true ->
+                    Domain;
+                false ->
+                    {domain, Domain}
+            end;
         {error, bad_module} ->
             error({handler_state, bad_module});
-        {error, {'EXIT', Reason}} ->
-            error({handler_state, Reason});
-        {error, Reason} ->
-            error({handler_state, Reason});
+        {error, {'EXIT', _Reason}} ->
+            error({handler_state, handler_exit});
+        {error, _Reason} ->
+            error({handler_state, handler_error});
         Domain ->
-            %% A handler that has not been upgraded yet still returns
-            %% the bare domain. An `{error, _}` from that path is the
-            %% gen_event failure above, already matched.
             Domain
+    end.
+
+%% 1.2.5 exports `wraps_domain/0`. 1.2.4 wraps but does not export it;
+%% that beam contains the atom `domain`. Older handlers do not.
+handler_wraps_domain() ->
+    Mod = sql_stream_store_actors_handler,
+    _ = code:ensure_loaded(Mod),
+    case erlang:function_exported(Mod, wraps_domain, 0) of
+        true ->
+            true;
+        false ->
+            handler_beam_has_domain(Mod)
+    end.
+
+handler_beam_has_domain(Mod) ->
+    case code:which(Mod) of
+        Path when is_list(Path) ->
+            case beam_lib:chunks(Path, [atoms]) of
+                {ok, {Mod, [{atoms, Atoms}]}} ->
+                    lists:keymember(domain, 2, Atoms);
+                _ ->
+                    false
+            end;
+        _ ->
+            false
     end.
 
 %% Domain lives in the handler. Copy it into the shell state so
@@ -162,7 +192,8 @@ with_domain(State) ->
 %% unpublished release must drop the table if it is still present.
 %% `ets:delete` raises `badarg` if the table vanished between the
 %% check and the delete, or if another process owns it. Cleanup is
-%% best-effort and must not fail boot or `code_change`.
+%% best-effort and must not fail boot or `code_change`. Log the
+%% failure class only. Do not log table contents.
 -spec drop_legacy_domain_table() -> ok.
 drop_legacy_domain_table() ->
     try
@@ -174,9 +205,23 @@ drop_legacy_domain_table() ->
                 ok
         end
     catch
-        _:_ ->
-            ok
+        Class:_Reason ->
+            warn_legacy_drop(Class)
+    end,
+    case ets:info(sql_stream_store_actors_domain) of
+        undefined ->
+            ok;
+        _ ->
+            warn_legacy_drop(still_present)
     end.
+
+warn_legacy_drop(Class) ->
+    logger:warning(
+        "sql_stream_store_actors: could not delete leftover table "
+        "sql_stream_store_actors_domain (~p)",
+        [Class]
+    ),
+    ok.
 
 %% OTP 25+ calls `format_status/1` with a map. The shell state is the
 %% runtime map. The user module sees its own domain as `state`.
