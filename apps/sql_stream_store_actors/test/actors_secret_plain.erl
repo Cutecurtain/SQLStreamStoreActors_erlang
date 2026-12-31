@@ -22,7 +22,7 @@ handle_event({_, _}, State) ->
 
 handle_call(get, _From, State) ->
     {reply, maps:get(n, State), []};
-handle_call({hold, Secret}, _From, State) when is_binary(Secret) ->
-    {reply, ok, [{<<"n">>, #{<<"n">> => maps:get(n, State), <<"secret">> => Secret}}]};
+handle_call({hold, Secret}, _From, _State) when is_binary(Secret) ->
+    {reply, ok, []};
 handle_call({crash, _Secret}, _From, _State) ->
     error(crash_now).

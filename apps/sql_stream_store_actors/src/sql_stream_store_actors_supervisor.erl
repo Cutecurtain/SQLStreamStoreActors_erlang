@@ -371,8 +371,7 @@ init(Opts) ->
     monitor_supervisor(maps:get(supervisor, Opts, undefined)),
     case sql_stream_store_actors_runtime:boot(Opts) of
         {ok, State} ->
-            ok = sql_stream_store_actors_runtime:remember_domain(State),
-            {ok, State, {continue, release}};
+            {ok, sql_stream_store_actors_runtime:with_domain(State), {continue, release}};
         {stop, Reason} ->
             {stop, Reason}
     end.
@@ -385,8 +384,9 @@ monitor_supervisor(_) ->
 
 %% Sync is a later call. This only releases.
 handle_continue(release, State) ->
-    State1 = sql_stream_store_actors_runtime:release(State),
-    ok = sql_stream_store_actors_runtime:remember_domain(State1),
+    State1 = sql_stream_store_actors_runtime:with_domain(
+        sql_stream_store_actors_runtime:release(State)
+    ),
     {noreply, State1}.
 
 %% After continue. No other work.
@@ -424,21 +424,16 @@ handle_info(Info, State) ->
     callback_async(handle_info, Info, State).
 
 terminate(Reason, State) ->
-    ok = sql_stream_store_actors_runtime:remember_domain(State),
     user_terminate(Reason, State),
     sql_stream_store_actors_runtime:terminate(State).
 
 -spec format_status(map()) -> map().
 format_status(Status) ->
-    Formatted = sql_stream_store_actors_runtime:format_status(Status),
-    ok = sql_stream_store_actors_runtime:forget_domain_after_status(Status),
-    Formatted.
+    sql_stream_store_actors_runtime:format_status(Status).
 
 -spec format_status(normal | terminate, list()) -> term().
 format_status(Opt, StatusData) ->
-    Formatted = sql_stream_store_actors_runtime:format_status(Opt, StatusData),
-    ok = sql_stream_store_actors_runtime:forget_domain_after_status(Opt),
-    Formatted.
+    sql_stream_store_actors_runtime:format_status(Opt, StatusData).
 
 %% Not a user callback. Refreshes this process. Writes nothing.
 code_change(_OldVsn, State, _Extra) ->
@@ -488,11 +483,9 @@ apply_events(Result, State, Events) ->
     end.
 
 applied({reply, Reply}, State) ->
-    ok = sql_stream_store_actors_runtime:remember_domain(State),
-    {reply, Reply, State};
+    {reply, Reply, sql_stream_store_actors_runtime:with_domain(State)};
 applied({stop, Reason, Reply}, State) ->
-    ok = sql_stream_store_actors_runtime:remember_domain(State),
-    {stop, Reason, Reply, State}.
+    {stop, Reason, Reply, sql_stream_store_actors_runtime:with_domain(State)}.
 
 append_call({error, reserved_type}, State) ->
     {reply, {error, reserved_type}, State};
@@ -545,8 +538,7 @@ async_events(State, Events) ->
 apply_async(State, Events) ->
     case sql_stream_store_actors_runtime:append_facts(State, Events) of
         {ok, State1} ->
-            ok = sql_stream_store_actors_runtime:remember_domain(State1),
-            {noreply, State1};
+            {noreply, sql_stream_store_actors_runtime:with_domain(State1)};
         {error, _Reason} ->
             {noreply, State};
         {stop, normal, {error, wrong_expected_version}, State1} ->

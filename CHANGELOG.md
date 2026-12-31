@@ -1,10 +1,17 @@
 # Changelog
 
+## 1.2.2
+
+- Do not use 1.2.1. That release kept actor domain data in a public ETS table, left entries behind after a normal stop, shutdown, or kill, and let any process read the plaintext domain.
+- The domain copy now lives only in the actor process state. There is no global table. Unknown `format_status` arguments are masked.
+- Patch `.appup` from 1.2.0 and from 1.2.1. The Extra is `{sql_stream_store_actors, upgrade}`.
+
 ## 1.2.1
 
-- `sql_stream_store_actors_gen_server` implements `format_status/1` and legacy `format_status/2`. OTP calls the shell, so a user module `format_status` (for example Ephemeral Ticket) now runs. Without a user callback, the default hides domain state and the last message.
-- The gen_statem shell, the supervisor shell, and the event handler do the same. Domain state lives in the handler; a crash there no longer dumps that state unredacted.
-- Patch `.appup` from 1.2.0. Process state is unchanged, so `code_change` does not rewrite the domain. The Extra is `{sql_stream_store_actors, upgrade}`.
+- Do not use this release.
+- `sql_stream_store_actors_gen_server` implements `format_status/1` and legacy `format_status/2`. OTP calls the shell, so a user module `format_status` now runs. Without a user callback, the default hides domain state and the last message.
+- The gen_statem shell, the supervisor shell, and the event handler do the same.
+- Patch `.appup` from 1.2.0.
 
 ## 1.2.0
 

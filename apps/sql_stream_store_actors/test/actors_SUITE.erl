@@ -41,6 +41,9 @@
     patch_appup_file_matches_upgrade/1,
     format_status_hides_secret_on_crash/1,
     format_status_default_hides_secret_on_crash/1,
+    domain_gone_after_normal_stop/1,
+    domain_gone_after_shutdown/1,
+    domain_gone_after_kill/1,
     command_lost_if_killed_before_append/1,
     two_appends_one_wins_loser_unregisters/1,
     open_then_kill_before_child_starts/1,
@@ -104,6 +107,9 @@ all() ->
         patch_appup_file_matches_upgrade,
         format_status_hides_secret_on_crash,
         format_status_default_hides_secret_on_crash,
+        domain_gone_after_normal_stop,
+        domain_gone_after_shutdown,
+        domain_gone_after_kill,
         command_lost_if_killed_before_append,
         two_appends_one_wins_loser_unregisters,
         open_then_kill_before_child_starts,
@@ -502,10 +508,12 @@ patch_appup_names_every_module(Config) ->
 patch_appup_file_matches_upgrade(Config) ->
     _ = ?config(world, Config),
     {ok, [{Vsn, Up, Down}]} = file:consult(appup_path()),
-    "1.2.1" = Vsn,
+    "1.2.2" = Vsn,
     Instructions = sql_stream_store_actors_appup:upgrade(),
-    [{"1.2.0", Instructions}] = Up,
-    [{"1.2.0", Instructions}] = Down.
+    true = lists:member({"1.2.0", Instructions}, Up),
+    true = lists:member({"1.2.1", Instructions}, Up),
+    true = lists:member({"1.2.0", Instructions}, Down),
+    true = lists:member({"1.2.1", Instructions}, Down).
 
 %% User `format_status/1` must run. The secret is in domain state and
 %% in the last command. Neither `sys:get_status/1` nor the crash log
@@ -516,6 +524,26 @@ format_status_hides_secret_on_crash(Config) ->
 %% No user `format_status`. The shell default still hides the secret.
 format_status_default_hides_secret_on_crash(Config) ->
     assert_secret_hidden(Config, <<"secret-plain">>, actors_secret_plain).
+
+%% Normal stop runs terminate. No domain copy may remain, and no
+%% other process may read one.
+domain_gone_after_normal_stop(Config) ->
+    assert_domain_gone(Config, <<"secret-stop">>, fun(Pid) ->
+        ok = gen_server:stop(Pid)
+    end).
+
+%% Shutdown is a real exit. It is not the crash-report case.
+domain_gone_after_shutdown(Config) ->
+    assert_domain_gone(Config, <<"secret-shutdown">>, fun(Pid) ->
+        exit(Pid, shutdown)
+    end).
+
+%% Kill skips terminate. Leftover state is still forbidden. This is
+%% not the crash-report test.
+domain_gone_after_kill(Config) ->
+    assert_domain_gone(Config, <<"secret-kill">>, fun(Pid) ->
+        exit(Pid, kill)
+    end).
 
 restart_folds_without_new_state(Config) ->
     World = world(Config),
@@ -1308,4 +1336,54 @@ flush_logs() ->
             flush_logs()
     after 0 ->
         ok
+    end.
+
+assert_domain_gone(Config, Id, Stop) ->
+    World = world(Config),
+    Secret = actors_secret:secret(),
+    process_flag(trap_exit, true),
+    {ok, Other} = actors_ct:start(World, <<Id/binary, "-other">>, actors_secret),
+    ok = sql_stream_store_actors:command(Other, {hold, Secret}),
+    {ok, Pid} = actors_ct:start(World, Id, actors_secret),
+    ok = sql_stream_store_actors:command(Pid, {hold, Secret}),
+    undefined = ets:whereis(sql_stream_store_actors_domain),
+    false = domain_readable_elsewhere(Secret),
+    Stop(Pid),
+    actors_ct:wait_dead(Pid),
+    undefined = ets:whereis(sql_stream_store_actors_domain),
+    false = domain_readable_elsewhere(Secret),
+    true = is_process_alive(Other),
+    false = contains_secret(sys:get_status(Other), Secret),
+    0 = sql_stream_store_actors:command(Other, get),
+    process_flag(trap_exit, false).
+
+%% A second process must not be able to read actor domain data.
+domain_readable_elsewhere(Secret) ->
+    Parent = self(),
+    Ref = make_ref(),
+    spawn(fun() ->
+        Parent ! {Ref, tables_contain_secret(ets:all(), Secret)}
+    end),
+    receive
+        {Ref, Found} ->
+            Found
+    end.
+
+tables_contain_secret([], _Secret) ->
+    false;
+tables_contain_secret([Table | Rest], Secret) ->
+    case table_contains_secret(Table, Secret) of
+        true ->
+            true;
+        false ->
+            tables_contain_secret(Rest, Secret)
+    end.
+
+table_contains_secret(Table, Secret) ->
+    try ets:tab2list(Table) of
+        Rows ->
+            contains_secret(Rows, Secret)
+    catch
+        _:_ ->
+            false
     end.
