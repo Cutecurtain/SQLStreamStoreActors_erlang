@@ -142,6 +142,7 @@ format_status(Opt, StatusData) ->
 code_change(OldVsn, State, Extra) ->
     case sql_stream_store_actors_runtime:library_upgrade(Extra) of
         true ->
+            ok = sql_stream_store_actors_runtime:drop_legacy_domain_table(),
             {ok, State};
         false ->
             case sql_stream_store_actors_runtime:finish_code_change(

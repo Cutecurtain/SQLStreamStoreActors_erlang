@@ -59,6 +59,7 @@
 -behaviour(application).
 
 start(_StartType, _StartArgs) ->
+    ok = sql_stream_store_actors_runtime:drop_legacy_domain_table(),
     sql_stream_store_actors_sup:start_link().
 
 stop(_State) ->
