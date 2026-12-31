@@ -73,7 +73,14 @@
     library_extra/0,
     library_upgrade/1,
     open_child_start/1,
-    has_call/1
+    has_call/1,
+    remember_domain/1,
+    forget_domain/0,
+    forget_domain_after_status/1,
+    format_status/1,
+    format_status/2,
+    format_handler_status/1,
+    format_handler_status/2
 ]).
 
 -define(LEASE_MS, 60000).
@@ -108,6 +115,293 @@ append_facts(State, Events) when is_list(Events) ->
 -spec handler_state(map()) -> term().
 handler_state(#{manager := Manager}) when is_pid(Manager) ->
     gen_event:call(Manager, ?BEHAVIOUR_HANDLER, state, infinity).
+
+%% Domain lives in the handler. `terminate/1` stops that manager
+%% before OTP calls `format_status`. Keep the last domain in ETS,
+%% not in the process dictionary: `sys:get_status/1` prints the
+%% dictionary unredacted.
+-define(DOMAIN_TABLE, sql_stream_store_actors_domain).
+
+-spec remember_domain(map()) -> ok.
+remember_domain(State) ->
+    try handler_state(State) of
+        Domain ->
+            ok = ensure_domain_table(),
+            true = ets:insert(?DOMAIN_TABLE, {self(), Domain}),
+            ok
+    catch
+        _:_ ->
+            ok
+    end.
+
+ensure_domain_table() ->
+    case ets:info(?DOMAIN_TABLE) of
+        undefined ->
+            try ets:new(?DOMAIN_TABLE, [named_table, public, set, {read_concurrency, true}]) of
+                _ ->
+                    ok
+            catch
+                error:badarg ->
+                    ok
+            end;
+        _ ->
+            ok
+    end.
+
+forget_domain() ->
+    case ets:info(?DOMAIN_TABLE) of
+        undefined ->
+            ok;
+        _ ->
+            ets:delete(?DOMAIN_TABLE, self()),
+            ok
+    end.
+
+%% Drop the cache only for a terminate status. `sys:get_status/1`
+%% can run again while the process is still up.
+-spec forget_domain_after_status(map() | normal | terminate) -> ok.
+forget_domain_after_status(terminate) ->
+    forget_domain();
+forget_domain_after_status(Status) when is_map(Status) ->
+    case maps:is_key(reason, Status) of
+        true ->
+            forget_domain();
+        false ->
+            ok
+    end;
+forget_domain_after_status(_) ->
+    ok.
+
+cached_domain() ->
+    case ets:info(?DOMAIN_TABLE) of
+        undefined ->
+            redacted;
+        _ ->
+            case ets:lookup(?DOMAIN_TABLE, self()) of
+                [{_, Domain}] ->
+                    Domain;
+                [] ->
+                    redacted
+            end
+    end.
+
+%% OTP 25+ calls `format_status/1` with a map. The shell state is the
+%% runtime map. The user module sees its own domain as `state`.
+-spec format_status(map()) -> map().
+format_status(Status) when is_map(Status) ->
+    format_status(status_opt(Status), Status).
+
+%% Legacy `format_status/2`. `Opt` is `normal` or `terminate`.
+%% `Status` is the OTP map, or `[PDict, State]`.
+-spec format_status(normal | terminate, map() | list()) -> map() | term().
+format_status(Opt, Status) when is_map(Status) ->
+    try
+        format_shell_status(Opt, Status)
+    catch
+        _:_ ->
+            redact_status(Status)
+    end;
+format_status(Opt, [_PDict, State, Data]) ->
+    Formatted = format_status(Opt, #{state => State, data => Data}),
+    {maps:get(state, Formatted, State), maps:get(data, Formatted, redacted)};
+format_status(Opt, [_PDict, State]) ->
+    format_status(Opt, [State]);
+format_status(Opt, [State]) ->
+    Formatted = format_status(Opt, #{state => State}),
+    maps:get(state, Formatted, redacted);
+format_status(_Opt, Status) ->
+    Status.
+
+%% The handler map holds the domain. OTP calls this module, not the
+%% user module. Delegate, or hide the domain.
+-spec format_handler_status(map()) -> map().
+format_handler_status(Status) when is_map(Status) ->
+    format_handler_status(status_opt(Status), Status).
+
+-spec format_handler_status(normal | terminate, map() | list()) -> map() | term().
+format_handler_status(Opt, Status) when is_map(Status) ->
+    try
+        format_handler_status_map(Opt, Status)
+    catch
+        _:_ ->
+            redact_status(Status)
+    end;
+format_handler_status(Opt, [_PDict, State]) ->
+    format_handler_status(Opt, [State]);
+format_handler_status(Opt, [State]) ->
+    Formatted = format_handler_status(Opt, #{state => State}),
+    maps:get(state, Formatted, redacted);
+format_handler_status(_Opt, Status) ->
+    Status.
+
+format_shell_status(Opt, Status) ->
+    Shell = shell_map(Status),
+    Domain = domain_for_status(Shell),
+    UserStatus = user_status_map(Status, Domain),
+    Module = shell_module(Shell),
+    Formatted = delegate_status(Module, Opt, UserStatus),
+    keep_keys(Status, Formatted).
+
+%% gen_server keeps the runtime map in `state`. gen_statem keeps the
+%% state name in `state` and the runtime map in `data`.
+shell_map(#{data := Data}) when is_map(Data) ->
+    Data;
+shell_map(#{state := State}) when is_map(State) ->
+    State;
+shell_map(_) ->
+    #{}.
+
+format_handler_status_map(Opt, Status) ->
+    Handler = maps:get(state, Status, #{}),
+    Domain = handler_domain(Handler),
+    Module = handler_module(Handler),
+    UserStatus = Status#{state => Domain},
+    Formatted = delegate_status(Module, Opt, UserStatus),
+    keep_keys(Status, Formatted).
+
+user_status_map(Status, Domain) ->
+    case maps:is_key(data, Status) of
+        true ->
+            Status#{data => Domain};
+        false ->
+            Status#{state => Domain}
+    end.
+
+delegate_status(Module, Opt, Status) when is_atom(Module) ->
+    case exported_status(Module, format_status, 1) of
+        true ->
+            user_format_status_1(Module, Status);
+        false ->
+            case exported_status(Module, format_status, 2) of
+                true ->
+                    user_format_status_2(Module, Opt, Status);
+                false ->
+                    redact_status(Status)
+            end
+    end;
+delegate_status(_Module, _Opt, Status) ->
+    redact_status(Status).
+
+user_format_status_1(Module, Status) ->
+    try Module:format_status(Status) of
+        NewStatus when is_map(NewStatus) ->
+            keep_keys(Status, NewStatus);
+        Other ->
+            Status#{state => Other}
+    catch
+        _:_ ->
+            redact_status(Status)
+    end.
+
+user_format_status_2(Module, Opt, Status) ->
+    Domain = user_domain(Status),
+    try Module:format_status(Opt, [get(), Domain]) of
+        Result ->
+            put_user_domain(Status, Result)
+    catch
+        _:_ ->
+            redact_status(Status)
+    end.
+
+user_domain(Status) ->
+    case maps:is_key(data, Status) of
+        true ->
+            maps:get(data, Status, redacted);
+        false ->
+            maps:get(state, Status, redacted)
+    end.
+
+put_user_domain(Status, Result) ->
+    case maps:is_key(data, Status) of
+        true ->
+            Status#{data => Result};
+        false ->
+            Status#{state => Result}
+    end.
+
+keep_keys(Original, New) when is_map(Original), is_map(New) ->
+    case lists:sort(maps:keys(Original)) =:= lists:sort(maps:keys(New)) of
+        true ->
+            New;
+        false ->
+            redact_status(Original)
+    end;
+keep_keys(Original, _New) ->
+    redact_status(Original).
+
+%% Hide the runtime map, the domain, and the last message. Keep
+%% `reason`. A crash report still names why the process stopped.
+redact_status(Status) when is_map(Status) ->
+    maps:map(fun redact_status_field/2, Status);
+redact_status(_Status) ->
+    redacted.
+
+redact_status_field(state, State) ->
+    public_state(State);
+redact_status_field(data, _Data) ->
+    redacted;
+redact_status_field(message, _Message) ->
+    redacted;
+redact_status_field(log, Log) ->
+    redact_log(Log);
+redact_status_field(_Key, Value) ->
+    Value.
+
+public_state(#{module := Module, id := Id}) ->
+    #{module => Module, id => Id};
+public_state(#{module := Module, state := _Domain}) ->
+    #{module => Module, state => redacted};
+public_state(_State) ->
+    redacted.
+
+redact_log(Log) when is_list(Log) ->
+    [redact_log_event(Event) || Event <- Log];
+redact_log(_Log) ->
+    redacted.
+
+redact_log_event({in, _Msg}) ->
+    {in, redacted};
+redact_log_event({in, _Msg, _From}) ->
+    {in, redacted};
+redact_log_event({out, _Msg, From, _State}) ->
+    {out, redacted, From, redacted};
+redact_log_event({noreply, _State}) ->
+    {noreply, redacted};
+redact_log_event(_Event) ->
+    redacted.
+
+%% Do not call the handler here. `sys:get_status/1` runs while the
+%% process is suspended, and a suspended handler does not answer
+%% `gen_event:call`. The cache is filled while the process is running.
+domain_for_status(_Shell) ->
+    cached_domain().
+
+shell_module(#{module := Module}) when is_atom(Module) ->
+    Module;
+shell_module(_) ->
+    undefined.
+
+handler_module(#{module := Module}) when is_atom(Module) ->
+    Module;
+handler_module(_) ->
+    undefined.
+
+handler_domain(#{state := Domain}) ->
+    Domain;
+handler_domain(_) ->
+    redacted.
+
+status_opt(Status) ->
+    case maps:is_key(reason, Status) of
+        true ->
+            terminate;
+        false ->
+            normal
+    end.
+
+exported_status(Module, Fun, Arity) ->
+    code:ensure_loaded(Module),
+    erlang:function_exported(Module, Fun, Arity).
 
 -spec version(map()) -> integer().
 version(State) ->
@@ -157,6 +451,7 @@ on_handler_exit(Reason, State) ->
 
 -spec terminate(map()) -> ok.
 terminate(State) ->
+    remember_domain(State),
     stop_tree(State),
     unregister_name(State),
     unregister_running(State),

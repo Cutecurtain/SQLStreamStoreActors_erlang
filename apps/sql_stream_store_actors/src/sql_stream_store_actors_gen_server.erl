@@ -17,6 +17,10 @@
 
 -behaviour(gen_server).
 
+%% OTP 27 deprecates `format_status/2`. The shell still exports it
+%% for a user module that only implements the legacy callback.
+-compile(nowarn_deprecated_callback).
+
 -export([
     start/1,
     init/1,
@@ -25,7 +29,9 @@
     handle_cast/2,
     handle_info/2,
     terminate/2,
-    code_change/3
+    code_change/3,
+    format_status/1,
+    format_status/2
 ]).
 
 %% User module. Missing `init/1` seeds the args. The runtime calls it.
@@ -43,6 +49,14 @@
 %% state. Missing writes nothing. `{error, Reason}` writes nothing.
 -callback code_change(term(), term(), term()) ->
     {ok, [{binary(), term()}]} | {error, term()}.
+%% Hide secrets in `sys:get_status/1` and in a crash report. The
+%% shell calls this. OTP calls the shell. `Status` is the OTP map:
+%% `state` is the domain, plus `message`, `reason`, and `log` when
+%% those keys are present. Return a map with the same keys.
+-callback format_status(map()) -> map().
+%% Legacy. Prefer `format_status/1`. `Opt` is `normal` or
+%% `terminate`. The second argument is `[PDict, Domain]`.
+-callback format_status(normal | terminate, list()) -> term().
 
 -optional_callbacks([
     init/1,
@@ -50,7 +64,9 @@
     handle_cast/2,
     handle_info/2,
     terminate/2,
-    code_change/3
+    code_change/3,
+    format_status/1,
+    format_status/2
 ]).
 
 -spec start(map()) -> {ok, pid()} | ignore | {error, term()}.
@@ -60,6 +76,7 @@ start(Opts) ->
 init(Opts) ->
     case sql_stream_store_actors_runtime:boot(Opts) of
         {ok, State} ->
+            ok = sql_stream_store_actors_runtime:remember_domain(State),
             {ok, State, {continue, release}};
         {stop, Reason} ->
             {stop, Reason}
@@ -67,7 +84,9 @@ init(Opts) ->
 
 %% Sync is a later call. This only releases.
 handle_continue(release, State) ->
-    {noreply, sql_stream_store_actors_runtime:release(State)}.
+    State1 = sql_stream_store_actors_runtime:release(State),
+    ok = sql_stream_store_actors_runtime:remember_domain(State1),
+    {noreply, State1}.
 
 %% After continue. No other work.
 handle_call(sync, _From, State) ->
@@ -104,8 +123,23 @@ handle_info(Info, State) ->
     callback_async(handle_info, Info, State).
 
 terminate(Reason, State) ->
+    ok = sql_stream_store_actors_runtime:remember_domain(State),
     user_terminate(Reason, State),
     sql_stream_store_actors_runtime:terminate(State).
+
+%% OTP calls this module. Forward to the user module when it exports
+%% `format_status`. Otherwise hide the domain and the last message.
+-spec format_status(map()) -> map().
+format_status(Status) ->
+    Formatted = sql_stream_store_actors_runtime:format_status(Status),
+    ok = sql_stream_store_actors_runtime:forget_domain_after_status(Status),
+    Formatted.
+
+-spec format_status(normal | terminate, list()) -> term().
+format_status(Opt, StatusData) ->
+    Formatted = sql_stream_store_actors_runtime:format_status(Opt, StatusData),
+    ok = sql_stream_store_actors_runtime:forget_domain_after_status(Opt),
+    Formatted.
 
 %% Library Extra only refreshes the cached callback. It is not the
 %% user's, and it writes nothing. Otherwise the user returns facts.
@@ -115,9 +149,15 @@ code_change(OldVsn, State, Extra) ->
         true ->
             {ok, State};
         false ->
-            sql_stream_store_actors_runtime:finish_code_change(
+            case sql_stream_store_actors_runtime:finish_code_change(
                 sql_stream_store_actors_runtime:code_change(State, OldVsn, Extra)
-            )
+            ) of
+                {ok, State1} = Ok ->
+                    ok = sql_stream_store_actors_runtime:remember_domain(State1),
+                    Ok;
+                Other ->
+                    Other
+            end
     end.
 
 %% In this process. The callback does not reply and does not return a
@@ -164,8 +204,10 @@ apply_events(Result, State, Events) ->
     end.
 
 applied({reply, Reply}, State) ->
+    ok = sql_stream_store_actors_runtime:remember_domain(State),
     {reply, Reply, State};
 applied({stop, Reason, Reply}, State) ->
+    ok = sql_stream_store_actors_runtime:remember_domain(State),
     {stop, Reason, Reply, State}.
 
 append_call({error, reserved_type}, State) ->
@@ -219,6 +261,7 @@ async_events(State, Events) ->
 apply_async(State, Events) ->
     case sql_stream_store_actors_runtime:append_facts(State, Events) of
         {ok, State1} ->
+            ok = sql_stream_store_actors_runtime:remember_domain(State1),
             {noreply, State1};
         {error, _Reason} ->
             {noreply, State};

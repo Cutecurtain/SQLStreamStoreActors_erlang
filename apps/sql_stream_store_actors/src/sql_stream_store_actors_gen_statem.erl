@@ -14,13 +14,19 @@
 
 -behaviour(gen_statem).
 
+%% OTP 27 deprecates `format_status/2`. Keep the legacy callback for
+%% a user module that only exports that arity.
+-compile(nowarn_deprecated_callback).
+
 -export([
     start/1,
     callback_mode/0,
     init/1,
     handle_event/4,
     terminate/3,
-    code_change/4
+    code_change/4,
+    format_status/1,
+    format_status/2
 ]).
 
 -callback callback_mode() -> state_functions | handle_event_function.
@@ -44,7 +50,19 @@
 %% names are not callbacks.
 -callback handle_event(term(), term(), term(), term()) -> term().
 
--optional_callbacks([init/1, terminate/3, handle_event/4, code_change/4]).
+%% Hide secrets in `sys:get_status/1` and in a crash report. `state`
+%% is the domain. Prefer `format_status/1`.
+-callback format_status(map()) -> map().
+-callback format_status(normal | terminate, list()) -> term().
+
+-optional_callbacks([
+    init/1,
+    terminate/3,
+    handle_event/4,
+    code_change/4,
+    format_status/1,
+    format_status/2
+]).
 
 %% No name. No link. The dispatcher links after `{ok, Pid}`.
 -spec start(map()) -> {ok, pid()} | ignore | {error, term()}.
@@ -63,6 +81,7 @@ callback_mode() ->
 init(Opts) ->
     case sql_stream_store_actors_runtime:boot(Opts) of
         {ok, State} ->
+            ok = sql_stream_store_actors_runtime:remember_domain(State),
             Name = state_name(sql_stream_store_actors_runtime:handler_state(State)),
             {ok, Name, State, [{next_event, internal, release}]};
         {stop, Reason} ->
@@ -71,7 +90,9 @@ init(Opts) ->
 
 -spec handle_event(term(), term(), term(), map()) -> term().
 handle_event(internal, release, _Name, State) ->
-    {keep_state, sql_stream_store_actors_runtime:release(State)};
+    State1 = sql_stream_store_actors_runtime:release(State),
+    ok = sql_stream_store_actors_runtime:remember_domain(State1),
+    {keep_state, State1};
 handle_event({call, From}, sync, _Name, State) ->
     reply(From, ok, State);
 handle_event({call, From}, fold, _Name, State) ->
@@ -115,12 +136,25 @@ handle_event({timeout, _TimeoutName} = EventType, EventContent, Name, State) ->
 
 -spec terminate(term(), term(), term()) -> ok.
 terminate(Reason, Name, State) ->
+    ok = sql_stream_store_actors_runtime:remember_domain(State),
     try user_terminate(Reason, Name, State)
     catch
         _:_ ->
             ok
     end,
     sql_stream_store_actors_runtime:terminate(State).
+
+-spec format_status(map()) -> map().
+format_status(Status) ->
+    Formatted = sql_stream_store_actors_runtime:format_status(Status),
+    ok = sql_stream_store_actors_runtime:forget_domain_after_status(Status),
+    Formatted.
+
+-spec format_status(normal | terminate, list()) -> term().
+format_status(Opt, StatusData) ->
+    Formatted = sql_stream_store_actors_runtime:format_status(Opt, StatusData),
+    ok = sql_stream_store_actors_runtime:forget_domain_after_status(Opt),
+    Formatted.
 
 %% Library Extra only refreshes the cached callback fun. OTP does that
 %% after this returns, not on resume. It writes nothing. Otherwise the
@@ -137,6 +171,7 @@ code_change(OldVsn, Name, State, Extra) ->
                 sql_stream_store_actors_runtime:code_change(State, OldVsn, Extra)
             ) of
                 {ok, State1} ->
+                    ok = sql_stream_store_actors_runtime:remember_domain(State1),
                     Name1 = state_name(sql_stream_store_actors_runtime:handler_state(State1)),
                     {ok, Name1, State1};
                 {error, Reason} ->
@@ -311,6 +346,7 @@ keep_action(_) ->
 apply_events(EventType, Reply, Name, State, Events, Actions) ->
     case sql_stream_store_actors_runtime:append_facts(State, Events) of
         {ok, State1} ->
+            ok = sql_stream_store_actors_runtime:remember_domain(State1),
             committed(EventType, Reply, Name, State1, Actions);
         {error, Reason} ->
             append_error(EventType, Reason, State);

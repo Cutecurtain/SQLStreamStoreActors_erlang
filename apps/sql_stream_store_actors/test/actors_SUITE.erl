@@ -38,6 +38,9 @@
     supervisor_code_change_writes_nothing/1,
     patch_modules_include_tree_shell_and_user/1,
     patch_appup_names_every_module/1,
+    patch_appup_file_matches_upgrade/1,
+    format_status_hides_secret_on_crash/1,
+    format_status_default_hides_secret_on_crash/1,
     command_lost_if_killed_before_append/1,
     two_appends_one_wins_loser_unregisters/1,
     open_then_kill_before_child_starts/1,
@@ -98,6 +101,9 @@ all() ->
         supervisor_code_change_writes_nothing,
         patch_modules_include_tree_shell_and_user,
         patch_appup_names_every_module,
+        patch_appup_file_matches_upgrade,
+        format_status_hides_secret_on_crash,
+        format_status_default_hides_secret_on_crash,
         command_lost_if_killed_before_append,
         two_appends_one_wins_loser_unregisters,
         open_then_kill_before_child_starts,
@@ -492,6 +498,24 @@ patch_appup_names_every_module(Config) ->
         {update, Mod, {advanced, Extra}, soft_purge, soft_purge, []} =
             lists:keyfind(Mod, 2, Instructions)
     end, Updated).
+
+patch_appup_file_matches_upgrade(Config) ->
+    _ = ?config(world, Config),
+    {ok, [{Vsn, Up, Down}]} = file:consult(appup_path()),
+    "1.2.1" = Vsn,
+    Instructions = sql_stream_store_actors_appup:upgrade(),
+    [{"1.2.0", Instructions}] = Up,
+    [{"1.2.0", Instructions}] = Down.
+
+%% User `format_status/1` must run. The secret is in domain state and
+%% in the last command. Neither `sys:get_status/1` nor the crash log
+%% may print it.
+format_status_hides_secret_on_crash(Config) ->
+    assert_secret_hidden(Config, <<"secret-hide">>, actors_secret).
+
+%% No user `format_status`. The shell default still hides the secret.
+format_status_default_hides_secret_on_crash(Config) ->
+    assert_secret_hidden(Config, <<"secret-plain">>, actors_secret_plain).
 
 restart_folds_without_new_state(Config) ->
     World = world(Config),
@@ -1201,4 +1225,87 @@ src_dir() ->
             Src;
         false ->
             filename:join([Lib, "..", "..", "..", "..", "apps", "sql_stream_store_actors", "src"])
+    end.
+
+appup_path() ->
+    Src = filename:join(src_dir(), "sql_stream_store_actors.appup"),
+    case filelib:is_file(Src) of
+        true ->
+            Src;
+        false ->
+            filename:join([code:lib_dir(sql_stream_store_actors), "ebin", "sql_stream_store_actors.appup"])
+    end.
+
+assert_secret_hidden(Config, Id, Module) ->
+    World = world(Config),
+    Secret = actors_secret:secret(),
+    process_flag(trap_exit, true),
+    Handler = actors_secret_log,
+    ok = logger:add_handler(Handler, actors_secret, #{config => self()}),
+    try
+        {ok, Pid} = actors_ct:start(World, Id, Module),
+        ok = sql_stream_store_actors:command(Pid, {hold, Secret}),
+        Status = sys:get_status(Pid),
+        false = contains_secret(Status, Secret),
+        true = is_pid(Pid),
+        %% Callback error. The shell stops with `command_failed`, which
+        %% is a gen_server crash report. `exit(Pid, kill)` is not.
+        {error, command_failed} = sql_stream_store_actors:command(Pid, {crash, Secret}),
+        Report = wait_crash_report(Pid),
+        true = is_crash_report(Report, Pid),
+        Text = crash_report_text(Report),
+        true = crash_report_text_captured(Text),
+        false = contains_secret(Report, Secret),
+        false = contains_secret(Text, Secret),
+        false = contains_secret(Status, Secret),
+        actors_ct:wait_dead(Pid)
+    after
+        _ = logger:remove_handler(Handler),
+        flush_logs(),
+        process_flag(trap_exit, false)
+    end.
+
+contains_secret(Term, Secret) ->
+    Bin = iolist_to_binary(io_lib:format("~0p", [Term])),
+    binary:match(Bin, Secret) =/= nomatch.
+
+%% Block until this pid's gen_server terminate report arrives. No
+%% timeout: a missing report fails the case on the Common Test
+%% timetrap, and an empty capture cannot pass.
+wait_crash_report(Pid) ->
+    receive
+        {actors_secret_log, #{msg := {report, #{label := {gen_server, terminate}, name := Pid} = Report}}} ->
+            Report;
+        {actors_secret_log, _Other} ->
+            wait_crash_report(Pid);
+        {'EXIT', _OtherPid, _Reason} ->
+            wait_crash_report(Pid)
+    end.
+
+is_crash_report(#{label := {gen_server, terminate}, name := Pid, reason := command_failed}, Pid) ->
+    true;
+is_crash_report(_Report, _Pid) ->
+    false.
+
+crash_report_text(Report) ->
+    Text = gen_server:format_log(Report, #{
+        single_line => false,
+        depth => unlimited,
+        chars_limit => unlimited
+    }),
+    unicode:characters_to_binary(Text).
+
+crash_report_text_captured(Text) when is_binary(Text) ->
+    binary:match(Text, <<"terminating">>) =/= nomatch andalso
+        binary:match(Text, <<"Last message">>) =/= nomatch andalso
+        binary:match(Text, <<"Server state">>) =/= nomatch.
+
+flush_logs() ->
+    receive
+        {actors_secret_log, _} ->
+            flush_logs();
+        {'EXIT', _, _} ->
+            flush_logs()
+    after 0 ->
+        ok
     end.

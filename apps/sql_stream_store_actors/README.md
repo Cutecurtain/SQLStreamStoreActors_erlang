@@ -10,7 +10,7 @@ This comes in with whichever actors package you depend on. You do not usually li
 
 ```erlang
 {deps, [
-    {sql_stream_store_actors, "1.2.0"}
+    {sql_stream_store_actors, "1.2.1"}
 ]}.
 ```
 
@@ -43,7 +43,11 @@ Decide returns facts. `handle_event({Type, Body}, State) -> State` applies them.
 
 `code_change/3` is optional on the gen_server behaviour. `code_change/4` is optional on the gen_statem behaviour. It returns `{ok, [{Type, Body}]}` or `{error, Reason}`. An empty list writes nothing. A list is facts. They are appended, then `handle_event/2` applies them. The callback does not return the next state. Missing writes nothing. `{error, Reason}` writes nothing and fails the code change. The directory handler is not a user callback. It is not a callback on the supervisor behaviour. That stream is the library's directory. A code change there refreshes the process and writes nothing. A fact belongs on a child.
 
-1.2.0 is a boot version. It has no `.appup`. A node on 1.1.0 or 1.0.0 cannot relup to it. Restart onto 1.2.0. Store and crypto 1.0.0 have no upgrade support. That arrived in their 1.1.0, and that version is itself a boot version with no `.appup`. A complex actors appup cannot relup those applications, so 1.1.1 cannot carry this dependency change. A later patch does not restart the application. `sql_stream_store_actors_appup:upgrade/0` is the relup instruction list for that later patch, and `downgrade/0` is the same list. The Extra is `{sql_stream_store_actors, upgrade}`. That refreshes the cached callbacks and does not call your `code_change`. Your `code_change` still runs for `sys:change_code` with your own Extra, and for an appup that updates your module, on a gen_server or a gen_statem. On a supervisor it does not. The shell is not the registered process. A child spec lists the shell and your module. A supervisor child also lists `sql_stream_store_actors_tree`. A hand-written spec whose start module is `sql_stream_store_actors` is still found, because the patch updates that module.
+1.2.0 is a boot version. It has no `.appup`. A node on 1.1.0 or 1.0.0 cannot relup to it. Restart onto 1.2.0. Store and crypto 1.0.0 have no upgrade support. That arrived in their 1.1.0, and that version is itself a boot version with no `.appup`. A complex actors appup cannot relup those applications, so 1.1.1 cannot carry this dependency change.
+
+1.2.1 patches 1.2.0. It does not restart the application. `sql_stream_store_actors.appup` uses `sql_stream_store_actors_appup:upgrade/0` on the way up and `downgrade/0` on the way down. The Extra is `{sql_stream_store_actors, upgrade}`. That refreshes the cached callbacks and does not call your `code_change`. Your `code_change` still runs for `sys:change_code` with your own Extra, and for an appup that updates your module, on a gen_server or a gen_statem. On a supervisor it does not. The shell is not the registered process. A child spec lists the shell and your module. A supervisor child also lists `sql_stream_store_actors_tree`. A hand-written spec whose start module is `sql_stream_store_actors` is still found, because the patch updates that module.
+
+The shell implements `format_status/1` and legacy `format_status/2`. OTP calls the shell. If your module exports `format_status`, the shell calls it with your domain as `state`. If it does not, the default hides domain state and the last message.
 
 `get` emits nothing. `{add, D}` emits `{<<"n">>, #{<<"n">> => N + D}}`. `handle_event/2` applies `{_, #{<<"n">> := N}}` to `N`.
 

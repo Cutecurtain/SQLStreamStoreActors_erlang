@@ -38,6 +38,10 @@
 
 -behaviour(gen_server).
 
+%% OTP 27 deprecates `format_status/2`. Keep the legacy callback for
+%% a user module that only exports that arity.
+-compile(nowarn_deprecated_callback).
+
 -export([
     start/1,
     init_config/2,
@@ -49,7 +53,9 @@
     handle_cast/2,
     handle_info/2,
     terminate/2,
-    code_change/3
+    code_change/3,
+    format_status/1,
+    format_status/2
 ]).
 
 %% User module. `init/1` is the supervisor callback. Same shape as
@@ -80,6 +86,9 @@
 -callback handle_cast(term(), term()) -> {noreply, [{binary(), term()}]}.
 -callback handle_info(term(), term()) -> {noreply, [{binary(), term()}]}.
 -callback terminate(term(), term()) -> term().
+%% Hide secrets in `sys:get_status/1` and in a crash report.
+-callback format_status(map()) -> map().
+-callback format_status(normal | terminate, list()) -> term().
 %% Not a user callback. The directory is the library's facts. A code
 %% change refreshes this process and writes nothing. A fact belongs
 %% on a child.
@@ -90,7 +99,9 @@
     handle_call/3,
     handle_cast/2,
     handle_info/2,
-    terminate/2
+    terminate/2,
+    format_status/1,
+    format_status/2
 ]).
 
 %% A supervisor with `handle_call/3` keeps this shell. One without
@@ -360,6 +371,7 @@ init(Opts) ->
     monitor_supervisor(maps:get(supervisor, Opts, undefined)),
     case sql_stream_store_actors_runtime:boot(Opts) of
         {ok, State} ->
+            ok = sql_stream_store_actors_runtime:remember_domain(State),
             {ok, State, {continue, release}};
         {stop, Reason} ->
             {stop, Reason}
@@ -373,7 +385,9 @@ monitor_supervisor(_) ->
 
 %% Sync is a later call. This only releases.
 handle_continue(release, State) ->
-    {noreply, sql_stream_store_actors_runtime:release(State)}.
+    State1 = sql_stream_store_actors_runtime:release(State),
+    ok = sql_stream_store_actors_runtime:remember_domain(State1),
+    {noreply, State1}.
 
 %% After continue. No other work.
 handle_call(sync, _From, State) ->
@@ -410,8 +424,21 @@ handle_info(Info, State) ->
     callback_async(handle_info, Info, State).
 
 terminate(Reason, State) ->
+    ok = sql_stream_store_actors_runtime:remember_domain(State),
     user_terminate(Reason, State),
     sql_stream_store_actors_runtime:terminate(State).
+
+-spec format_status(map()) -> map().
+format_status(Status) ->
+    Formatted = sql_stream_store_actors_runtime:format_status(Status),
+    ok = sql_stream_store_actors_runtime:forget_domain_after_status(Status),
+    Formatted.
+
+-spec format_status(normal | terminate, list()) -> term().
+format_status(Opt, StatusData) ->
+    Formatted = sql_stream_store_actors_runtime:format_status(Opt, StatusData),
+    ok = sql_stream_store_actors_runtime:forget_domain_after_status(Opt),
+    Formatted.
 
 %% Not a user callback. Refreshes this process. Writes nothing.
 code_change(_OldVsn, State, _Extra) ->
@@ -461,8 +488,10 @@ apply_events(Result, State, Events) ->
     end.
 
 applied({reply, Reply}, State) ->
+    ok = sql_stream_store_actors_runtime:remember_domain(State),
     {reply, Reply, State};
 applied({stop, Reason, Reply}, State) ->
+    ok = sql_stream_store_actors_runtime:remember_domain(State),
     {stop, Reason, Reply, State}.
 
 append_call({error, reserved_type}, State) ->
@@ -516,6 +545,7 @@ async_events(State, Events) ->
 apply_async(State, Events) ->
     case sql_stream_store_actors_runtime:append_facts(State, Events) of
         {ok, State1} ->
+            ok = sql_stream_store_actors_runtime:remember_domain(State1),
             {noreply, State1};
         {error, _Reason} ->
             {noreply, State};

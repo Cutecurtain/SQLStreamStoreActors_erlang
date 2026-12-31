@@ -22,13 +22,19 @@
 
 -include_lib("sql_stream_store_common/include/sql_stream_store.hrl").
 
+%% OTP 27 deprecates `format_status/2`. Keep the legacy callback for
+%% a user module that only exports that arity.
+-compile(nowarn_deprecated_callback).
+
 -export([
     init/1,
     handle_event/2,
     handle_call/2,
     handle_info/2,
     terminate/2,
-    code_change/3
+    code_change/3,
+    format_status/1,
+    format_status/2
 ]).
 
 init(#{module := Module, state := State, drop := Drop}) when is_atom(Module), is_list(Drop) ->
@@ -62,6 +68,16 @@ terminate(_Arg, _Handler) ->
 %% ask the user for facts. The shell does.
 code_change(_OldVsn, Handler, _Extra) ->
     {ok, Handler}.
+
+%% OTP calls this handler, not the user module. Forward when the
+%% user exports `format_status`. Otherwise hide the domain.
+-spec format_status(map()) -> map().
+format_status(Status) ->
+    sql_stream_store_actors_runtime:format_handler_status(Status).
+
+-spec format_status(normal | terminate, list()) -> term().
+format_status(Opt, StatusData) ->
+    sql_stream_store_actors_runtime:format_handler_status(Opt, StatusData).
 
 apply_message(#stream_message{type = Type} = Message, #{drop := Drop} = Handler) ->
     case lists:member(Type, Drop) of
