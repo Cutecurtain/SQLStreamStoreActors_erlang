@@ -556,6 +556,14 @@ appup_loads_runtime_before_handler(Config) ->
 %% A live 1.2.3 actor must survive a relup to 1.2.5. Fold must stay
 %% the bare domain, not `{domain, Domain}`.
 relup_from_1_2_3_keeps_active_actor(Config) ->
+    case code:ensure_loaded(sql_stream_store_in_memory_store) of
+        {module, sql_stream_store_in_memory_store} ->
+            relup_from_1_2_3(Config);
+        {error, _} ->
+            {skip, "relup peer needs the in-memory store"}
+    end.
+
+relup_from_1_2_3(Config) ->
     Priv = ?config(priv_dir, Config),
     Old = filename:join(Priv, "actors-1.2.3"),
     ok = compile_actors_tag("v1.2.3", Old),
@@ -701,19 +709,26 @@ with_domain_keeps_last_copy_when_handler_gone(Config) ->
     CrashState = sys:get_state(CrashPid),
     CrashKept = maps:get(domain, CrashState),
     CrashManager = maps:get(manager, CrashState),
+    Saved = sys:get_state(CrashManager),
     crash_behaviour_handler(CrashManager),
-    try sql_stream_store_actors_runtime:handler_state(CrashState) of
-        CrashReply ->
-            error({handler_state_should_fail, CrashReply})
-    catch
-        error:{handler_state, handler_exit} = Reason ->
-            false = contains_secret(Reason, Secret),
-            ok;
-        error:{handler_state, bad_module} ->
-            %% The handler may already have left after the crash.
-            ok
-    end,
-    #{domain := CrashKept} = sql_stream_store_actors_runtime:with_domain(CrashState).
+    try
+        try sql_stream_store_actors_runtime:handler_state(CrashState) of
+            CrashReply ->
+                error({handler_state_should_fail, CrashReply})
+        catch
+            error:{handler_state, handler_exit} = Reason ->
+                false = contains_secret(Reason, Secret),
+                ok;
+            error:{handler_state, bad_module} ->
+                %% The handler may already have left after the crash.
+                ok
+        end,
+        #{domain := CrashKept} = sql_stream_store_actors_runtime:with_domain(CrashState)
+    after
+        restore_manager_state(CrashManager, Saved),
+        actors_ct:kill(Missing),
+        actors_ct:kill(CrashPid)
+    end.
 
 %% User `format_status/1` must run. The secret is in domain state and
 %% in the last command. Neither `sys:get_status/1` nor the crash log
@@ -1637,6 +1652,15 @@ crash_handler_entry({sql_stream_store_actors_handler, behaviour, _State}) ->
     {sql_stream_store_actors_handler, behaviour, not_a_handler_map};
 crash_handler_entry(Entry) ->
     Entry.
+
+restore_manager_state(Manager, Saved) ->
+    case is_process_alive(Manager) of
+        true ->
+            sys:replace_state(Manager, fun(_Now) -> Saved end),
+            ok;
+        false ->
+            ok
+    end.
 
 wait_legacy_drop_warning() ->
     receive
