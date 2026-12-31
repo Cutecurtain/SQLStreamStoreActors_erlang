@@ -16,6 +16,8 @@
     all/0,
     init_per_testcase/2,
     end_per_testcase/2,
+    peer_utc_now/0,
+    start_local_world/0,
     restart_same_id_no_second_id/1,
     local_and_global_same_binary/1,
     bad_id_rejected_before_append/1,
@@ -39,6 +41,8 @@
     patch_modules_include_tree_shell_and_user/1,
     patch_appup_names_every_module/1,
     patch_appup_file_matches_upgrade/1,
+    appup_loads_runtime_before_handler/1,
+    relup_from_1_2_3_keeps_active_actor/1,
     legacy_domain_table_dropped_at_app_start/1,
     legacy_domain_table_dropped_at_code_change/1,
     drop_legacy_domain_table_survives_foreign_owner/1,
@@ -110,6 +114,8 @@ all() ->
         patch_modules_include_tree_shell_and_user,
         patch_appup_names_every_module,
         patch_appup_file_matches_upgrade,
+        appup_loads_runtime_before_handler,
+        relup_from_1_2_3_keeps_active_actor,
         legacy_domain_table_dropped_at_app_start,
         legacy_domain_table_dropped_at_code_change,
         drop_legacy_domain_table_survives_foreign_owner,
@@ -496,10 +502,12 @@ patch_appup_names_every_module(Config) ->
            filename:extension(Name) =:= ".erl"
     ]),
     Instructions = sql_stream_store_actors_appup:upgrade(),
-    Instructions = sql_stream_store_actors_appup:downgrade(),
+    Down = sql_stream_store_actors_appup:downgrade(),
     Extra = sql_stream_store_actors_runtime:library_extra(),
     Named = lists:sort([instruction_mod(Instruction) || Instruction <- Instructions]),
+    NamedDown = lists:sort([instruction_mod(Instruction) || Instruction <- Down]),
     Mods = Named,
+    Mods = NamedDown,
     Updated = [
         sql_stream_store_actors,
         sql_stream_store_actors_gen_server,
@@ -518,16 +526,60 @@ patch_appup_names_every_module(Config) ->
 patch_appup_file_matches_upgrade(Config) ->
     _ = ?config(world, Config),
     {ok, [{Vsn, Up, Down}]} = file:consult(appup_path()),
-    "1.2.4" = Vsn,
+    "1.2.5" = Vsn,
     Instructions = sql_stream_store_actors_appup:upgrade(),
+    Downgrade = sql_stream_store_actors_appup:downgrade(),
     true = lists:member({"1.2.0", Instructions}, Up),
     true = lists:member({"1.2.1", Instructions}, Up),
     true = lists:member({"1.2.2", Instructions}, Up),
     true = lists:member({"1.2.3", Instructions}, Up),
-    true = lists:member({"1.2.0", Instructions}, Down),
-    true = lists:member({"1.2.1", Instructions}, Down),
-    true = lists:member({"1.2.2", Instructions}, Down),
-    true = lists:member({"1.2.3", Instructions}, Down).
+    true = lists:member({"1.2.4", Instructions}, Up),
+    true = lists:member({"1.2.0", Downgrade}, Down),
+    true = lists:member({"1.2.1", Downgrade}, Down),
+    true = lists:member({"1.2.2", Downgrade}, Down),
+    true = lists:member({"1.2.3", Downgrade}, Down),
+    true = lists:member({"1.2.4", Downgrade}, Down).
+
+%% Upgrade must load the new runtime before the handler starts
+%% wrapping. Otherwise the old runtime stores `{domain, Domain}`.
+appup_loads_runtime_before_handler(Config) ->
+    _ = ?config(world, Config),
+    Up = sql_stream_store_actors_appup:upgrade(),
+    Down = sql_stream_store_actors_appup:downgrade(),
+    Runtime = index_of_load(sql_stream_store_actors_runtime, Up),
+    Handler = index_of_update(sql_stream_store_actors_handler, Up),
+    true = Runtime < Handler,
+    DownHandler = index_of_update(sql_stream_store_actors_handler, Down),
+    DownRuntime = index_of_load(sql_stream_store_actors_runtime, Down),
+    true = DownHandler < DownRuntime.
+
+%% A live 1.2.3 actor must survive a relup to 1.2.5. Fold must stay
+%% the bare domain, not `{domain, Domain}`.
+relup_from_1_2_3_keeps_active_actor(Config) ->
+    Priv = ?config(priv_dir, Config),
+    Old = filename:join(Priv, "actors-1.2.3"),
+    ok = compile_actors_tag("v1.2.3", Old),
+    Paths = peer_paths(Old),
+    {ok, Peer, _Node} = peer:start_link(#{
+        connection => standard_io,
+        args => lists:append([["-pa", Path] || Path <- Paths])
+    }),
+    try
+        World = peer:call(Peer, ?MODULE, start_local_world, []),
+        Pid = start_peer_actor(Peer, World),
+        true = is_pid(Pid),
+        ok = peer:call(Peer, sql_stream_store_actors, command, [Pid, {add, 3}]),
+        3 = peer:call(Peer, sql_stream_store_actors, fold, [Pid]),
+        ok = apply_upgrade_on(Peer, code:lib_dir(sql_stream_store_actors)),
+        true = peer:call(Peer, erlang, is_process_alive, [Pid]),
+        Fold = peer:call(Peer, sql_stream_store_actors, fold, [Pid]),
+        3 = Fold,
+        false = Fold =:= {domain, 3},
+        ok = peer:call(Peer, sql_stream_store_actors, command, [Pid, {add, 1}]),
+        4 = peer:call(Peer, sql_stream_store_actors, fold, [Pid])
+    after
+        peer:stop(Peer)
+    end.
 
 %% A leftover public table from unpublished 1.2.1 must disappear when
 %% the application starts.
@@ -558,7 +610,10 @@ drop_legacy_domain_table_survives_foreign_owner(Config) ->
     _ = ?config(world, Config),
     Parent = self(),
     Owner = spawn(fun() ->
-        _ = ets:new(sql_stream_store_actors_domain, [named_table, public, set]),
+        %% Protected: a non-owner cannot delete it, so cleanup must
+        %% warn and still return `ok`.
+        Tab = ets:new(sql_stream_store_actors_domain, [named_table, protected, set]),
+        true = ets:insert(Tab, {secret, actors_secret:secret()}),
         Parent ! {legacy_owner, self()},
         receive
             stop ->
@@ -570,8 +625,17 @@ drop_legacy_domain_table_survives_foreign_owner(Config) ->
             ok
     end,
     true = ets:info(sql_stream_store_actors_domain) =/= undefined,
-    ok = sql_stream_store_actors_runtime:drop_legacy_domain_table(),
-    ok = sql_stream_store_actors_runtime:drop_legacy_domain_table(),
+    ok = logger:add_handler(legacy_drop_log, actors_secret, #{config => self()}),
+    try
+        ok = sql_stream_store_actors_runtime:drop_legacy_domain_table(),
+        ok = sql_stream_store_actors_runtime:drop_legacy_domain_table(),
+        Warning = wait_legacy_drop_warning(),
+        false = contains_secret(Warning, actors_secret:secret())
+    after
+        _ = logger:remove_handler(legacy_drop_log),
+        flush_logs()
+    end,
+    true = ets:info(sql_stream_store_actors_domain) =/= undefined,
     Owner ! stop,
     true = actors_ct:wait_dead(Owner),
     undefined = ets:info(sql_stream_store_actors_domain),
@@ -610,21 +674,46 @@ handler_state_error_is_not_stored_as_domain(Config) ->
     end.
 
 %% Events may already be saved when the refresh runs. A failed read
-%% must keep the last copy instead of crashing the caller.
+%% must keep the last copy instead of crashing the caller. Cover the
+%% real `bad_module` and handler-crash exits.
 with_domain_keeps_last_copy_when_handler_gone(Config) ->
-    _ = ?config(world, Config),
-    Kept = #{kept => true},
-    #{domain := Kept} = sql_stream_store_actors_runtime:with_domain(#{
-        manager => self(),
-        domain => Kept
-    }),
-    try sql_stream_store_actors_runtime:with_domain(#{manager => self()}) of
-        Unexpected ->
-            error({with_domain_should_crash, Unexpected})
+    World = world(Config),
+    Secret = actors_secret:secret(),
+    {ok, Missing} = actors_ct:start(World, <<"domain-bad-module">>, actors_secret),
+    ok = sql_stream_store_actors:command(Missing, {hold, Secret}),
+    State = sys:get_state(Missing),
+    Kept = maps:get(domain, State),
+    true = contains_secret(Kept, Secret),
+    Manager = maps:get(manager, State),
+    ok = gen_event:delete_handler(
+        Manager, {sql_stream_store_actors_handler, behaviour}, kill
+    ),
+    try sql_stream_store_actors_runtime:handler_state(State) of
+        MissingReply ->
+            error({handler_state_should_fail, MissingReply})
     catch
-        _:_ ->
+        error:{handler_state, bad_module} ->
             ok
-    end.
+    end,
+    #{domain := Kept} = sql_stream_store_actors_runtime:with_domain(State),
+    {ok, CrashPid} = actors_ct:start(World, <<"domain-handler-exit">>, actors_secret),
+    ok = sql_stream_store_actors:command(CrashPid, {hold, Secret}),
+    CrashState = sys:get_state(CrashPid),
+    CrashKept = maps:get(domain, CrashState),
+    CrashManager = maps:get(manager, CrashState),
+    crash_behaviour_handler(CrashManager),
+    try sql_stream_store_actors_runtime:handler_state(CrashState) of
+        CrashReply ->
+            error({handler_state_should_fail, CrashReply})
+    catch
+        error:{handler_state, handler_exit} = Reason ->
+            false = contains_secret(Reason, Secret),
+            ok;
+        error:{handler_state, bad_module} ->
+            %% The handler may already have left after the crash.
+            ok
+    end,
+    #{domain := CrashKept} = sql_stream_store_actors_runtime:with_domain(CrashState).
 
 %% User `format_status/1` must run. The secret is in domain state and
 %% in the last command. Neither `sys:get_status/1` nor the crash log
@@ -1520,3 +1609,146 @@ create_legacy_domain_table() ->
     undefined = ets:info(sql_stream_store_actors_domain),
     _ = ets:new(sql_stream_store_actors_domain, [named_table, public, set]),
     ok.
+
+index_of_load(Mod, Instructions) ->
+    index_of({load_module, Mod, soft_purge, soft_purge, []}, Instructions, 1).
+
+index_of_update(Mod, Instructions) ->
+    Extra = sql_stream_store_actors_runtime:library_extra(),
+    index_of({update, Mod, {advanced, Extra}, soft_purge, soft_purge, []}, Instructions, 1).
+
+index_of(Item, [Item | _], N) ->
+    N;
+index_of(Item, [_ | Rest], N) ->
+    index_of(Item, Rest, N + 1).
+
+crash_behaviour_handler(Manager) ->
+    sys:replace_state(Manager, fun
+        ({sql_stream_store_actors_handler, behaviour, _State}) ->
+            {sql_stream_store_actors_handler, behaviour, not_a_handler_map};
+        (Handlers) when is_list(Handlers) ->
+            [crash_handler_entry(Entry) || Entry <- Handlers];
+        (Other) ->
+            Other
+    end),
+    ok.
+
+crash_handler_entry({sql_stream_store_actors_handler, behaviour, _State}) ->
+    {sql_stream_store_actors_handler, behaviour, not_a_handler_map};
+crash_handler_entry(Entry) ->
+    Entry.
+
+wait_legacy_drop_warning() ->
+    receive
+        {actors_secret_log, Event} ->
+            case legacy_drop_warning(Event) of
+                true ->
+                    Event;
+                false ->
+                    wait_legacy_drop_warning()
+            end
+    end.
+
+legacy_drop_warning(#{msg := Msg}) ->
+    contains_secret(Msg, <<"sql_stream_store_actors_domain">>);
+legacy_drop_warning(_) ->
+    false.
+
+peer_paths(OldEbin) ->
+    Current = code:lib_dir(sql_stream_store_actors),
+    TestDir = filename:dirname(code:which(actors_edge)),
+    Rest = [
+        Path
+        || Path <- code:get_path(),
+           Path =/= Current,
+           filename:basename(Path) =/= "sql_stream_store_actors"
+    ],
+    [OldEbin, TestDir | Rest].
+
+compile_actors_tag(Tag, Dest) ->
+    Root = git_root(filename:dirname(src_dir())),
+    ok = filelib:ensure_dir(filename:join(Dest, "x")),
+    Cmd = lists:flatten(io_lib:format(
+        "git -C ~s archive ~s apps/sql_stream_store_actors/src | tar -x -C ~s --strip-components=3",
+        [Root, Tag, Dest]
+    )),
+    "" = os:cmd(Cmd ++ "; echo -n"),
+    Files = filelib:wildcard(filename:join(Dest, "*.erl")),
+    true = Files =/= [],
+    lists:foreach(fun(File) ->
+        {ok, _} = compile:file(File, [
+            {outdir, Dest},
+            {i, filename:join(code:lib_dir(sql_stream_store_common), "include")},
+            debug_info
+        ])
+    end, Files),
+    AppSrc = hd(filelib:wildcard(filename:join([Dest, "**", "sql_stream_store_actors.app.src"]))),
+    {ok, [{application, sql_stream_store_actors, Props}]} = file:consult(AppSrc),
+    App = {application, sql_stream_store_actors, Props},
+    ok = file:write_file(
+        filename:join(Dest, "sql_stream_store_actors.app"),
+        io_lib:format("~p.~n", [App])
+    ),
+    ok.
+
+peer_utc_now() ->
+    erlang:system_time(microsecond).
+
+git_root(Dir) ->
+    case filelib:is_dir(filename:join(Dir, ".git")) orelse filelib:is_file(filename:join(Dir, ".git")) of
+        true ->
+            Dir;
+        false ->
+            Parent = filename:dirname(Dir),
+            case Parent =:= Dir of
+                true ->
+                    error(no_git_root);
+                false ->
+                    git_root(Parent)
+            end
+    end.
+
+start_local_world() ->
+    {ok, _} = application:ensure_all_started(sql_stream_store_in_memory),
+    {ok, _} = application:ensure_all_started(sql_stream_store_actors),
+    {ok, Pid} = sql_stream_store_in_memory_store:start(#{
+        get_utc_now => fun peer_utc_now/0
+    }),
+    Store = sql_stream_store:store(sql_stream_store_in_memory_store, Pid),
+    {ok, Cursor} = sql_stream_store_actors_cursor_memory:start_link(),
+    ok = sql_stream_store_actors_cursor:ensure_schema(Cursor),
+    #{store => Store, cursor => Cursor}.
+
+start_peer_actor(Peer, #{store := Store, cursor := Cursor}) ->
+    {ok, Pid} = peer:call(Peer, sql_stream_store_actors, start_link, [#{
+        store => Store,
+        cursor => Cursor,
+        id => <<"relup-1.2.3">>,
+        module => actors_edge,
+        register => none
+    }]),
+    Pid.
+
+apply_upgrade_on(Peer, NewLib) ->
+    Ebin = filename:join(NewLib, "ebin"),
+    true = peer:call(Peer, code, add_patha, [Ebin]),
+    lists:foreach(fun(Instruction) ->
+        apply_instruction(Peer, Instruction)
+    end, sql_stream_store_actors_appup:upgrade()),
+    ok.
+
+apply_instruction(Peer, {load_module, Mod, _, _, _}) ->
+    {module, Mod} = peer:call(Peer, code, load_file, [Mod]),
+    ok;
+apply_instruction(Peer, {update, Mod, {advanced, Extra}, _, _, _}) ->
+    Pids = peer:call(Peer, erlang, processes, []),
+    lists:foreach(fun(Pid) ->
+        case peer:call(Peer, erlang, check_process_code, [Pid, Mod]) of
+            true ->
+                ok = peer:call(Peer, sys, suspend, [Pid]),
+                ok = peer:call(Peer, sys, change_code, [Pid, Mod, v1, Extra]),
+                ok = peer:call(Peer, sys, resume, [Pid]);
+            false ->
+                ok
+        end
+    end, Pids).
