@@ -47,7 +47,9 @@ Decide returns facts. `handle_event({Type, Body}, State) -> State` applies them.
 
 1.2.1 must not be used. 1.2.1, 1.2.2, 1.2.3, and 1.2.4 were not published. The supported upgrade paths to 1.3.0 are 1.2.5 and 1.2.0. It does not restart the application. `sql_stream_store_actors.appup` uses `sql_stream_store_actors_appup:upgrade/0` on the way up and `downgrade/0` on the way down. The Extra is `{sql_stream_store_actors, upgrade}`. That refreshes the cached callbacks and does not call your `code_change`. Your `code_change` still runs for `sys:change_code` with your own Extra, and for an appup that updates your module, on a gen_server or a gen_statem. On a supervisor it does not. The shell is not the registered process. A child spec lists the shell and your module. A supervisor child also lists `sql_stream_store_actors_tree`. A hand-written spec whose start module is `sql_stream_store_actors` is still found, because the patch updates that module.
 
-The shell implements `format_status/1` and legacy `format_status/2`. OTP calls the shell. If your module exports `format_status`, the shell calls it with your domain as `state`. If it does not, the default hides domain state and the last message.
+The shell implements `format_status/1` and legacy `format_status/2`. OTP calls the shell. If your module exports `format_status`, the shell calls it with your domain as `state`. If it does not, the default hides domain state and the last message. A supervisor with no shell keeps that state in `sql_stream_store_actors_tree`, and the tree hides it the same way.
+
+`read_forwards/3` stays in 1.3.0 so a 1.2.5 or 1.2.0 runtime can still call it while io is loaded and runtime is not. Removing it in this version is an undef window. Drop it in the next minor.
 
 `get` emits nothing. `{add, D}` emits `{<<"n">>, #{<<"n">> => N + D}}`. `handle_event/2` applies `{_, #{<<"n">> := N}}` to `N`.
 

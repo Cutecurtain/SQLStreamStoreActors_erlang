@@ -24,6 +24,10 @@
 
 -behaviour(supervisor).
 
+%% OTP 27 deprecates `format_status/2`. Keep the legacy callback for
+%% a caller that still uses that arity.
+-compile(nowarn_deprecated_callback).
+
 -export([
     start_link/0,
     start_front/1,
@@ -35,7 +39,9 @@
     handle_cast/2,
     handle_info/2,
     terminate/2,
-    code_change/3
+    code_change/3,
+    format_status/1,
+    format_status/2
 ]).
 
 -define(PIDS, sql_stream_store_actors_supervisor_pids).
@@ -225,6 +231,17 @@ code_change(OldVsn, #{shell := Shell} = State, Extra) when is_pid(Shell) ->
     end;
 code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
+
+%% A supervisor with no shell keeps the runtime map in this process.
+%% OTP calls this module. Hide the domain, the cursor, and the last
+%% message the same way the shells do.
+-spec format_status(map()) -> map().
+format_status(Status) ->
+    sql_stream_store_actors_runtime:format_status(Status).
+
+-spec format_status(normal | terminate, list()) -> term().
+format_status(Opt, StatusData) ->
+    sql_stream_store_actors_runtime:format_status(Opt, StatusData).
 
 %% If the release handler already suspended the shell, do not resume it.
 %% Resuming early makes the handler's later change_code fail.

@@ -24,7 +24,8 @@
     insert_duplicate/1,
     update_cursor_changes_bound/1,
     delete_supervisor_drops_cursor/1,
-    delete_child_keeps_cursor/1
+    delete_child_keeps_cursor/1,
+    format_status_masks_connect/1
 ]).
 
 %% Just above signed 32-bit max. A TYPE_LONG bind does not survive.
@@ -38,7 +39,8 @@ all() ->
         insert_duplicate,
         update_cursor_changes_bound,
         delete_supervisor_drops_cursor,
-        delete_child_keeps_cursor
+        delete_child_keeps_cursor,
+        format_status_masks_connect
     ].
 
 suite() ->
@@ -54,10 +56,21 @@ init_per_suite(Config) ->
         {Owner, {ok, Extra}} ->
             [{owner, Owner} | Extra] ++ Config;
         {Owner, {error, Reason}} ->
+            remove_mysql_container(),
             ct:fail(Reason)
     after 600000 ->
+        remove_mysql_container(),
         ct:fail(fixture_timeout)
     end.
+
+remove_mysql_container() ->
+    try sql_stream_store_mysql_container:remove_if_used() of
+        _ -> ok
+    catch
+        _:_ -> ok
+    end,
+    os:cmd("docker rm -f sql-stream-store-tests-mysql >/dev/null 2>&1"),
+    ok.
 
 end_per_suite(Config) ->
     dispose(?config(store, Config)),
@@ -242,3 +255,10 @@ dispose(Store) ->
         _:_ ->
             ok
     end.
+
+format_status_masks_connect(Config) ->
+    {cursor, Mod, State} = cursor(Config),
+    true = is_function(maps:get(connect, State), 0),
+    Formatted = Mod:format_status(#{state => State}),
+    masked = maps:get(connect, maps:get(state, Formatted)),
+    false = maps:get(connect, maps:get(state, Formatted)) =:= maps:get(connect, State).

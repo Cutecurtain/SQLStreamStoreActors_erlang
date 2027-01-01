@@ -6,8 +6,11 @@
 - A `page_size` that is not an integer from 1 through 10000 fails the start with `{bad_page_size, page_size}`. The error does not include the value.
 - `notify_committed/3`, `read_committed/2`, and `shred_tree/3` use the same page fold. They do not collect the rest of the stream.
 - Claim still uses the version read before the fold. A write during replay still stops the start with `wrong_expected_version`. There is no catch-up and no domain snapshot. The domain stream is still read from version 0.
-- `.appup` from 1.2.5 and from 1.2.0, up and down. Those are the supported upgrade paths. 1.2.1, 1.2.2, 1.2.3, and 1.2.4 were not published. `sql_stream_store_actors_io` is loaded before runtime, both ways. Runtime is loaded before the handler on the way up.
+- `.appup` from 1.2.5 and from 1.2.0, up and down. Those are the supported upgrade paths. 1.2.1, 1.2.2, 1.2.3, and 1.2.4 were not published. Upgrade loads `sql_stream_store_actors_io` before runtime. Downgrade loads runtime before io. Runtime is loaded before the handler on the way up.
 - A commit of several events is notified in stream order. The previous page fold reversed that batch.
+- `read_forwards/3` stays in 1.3.0. A 1.2.5 or 1.2.0 runtime still calls it after the new io is loaded and before the new runtime is loaded. Removing it now is an undef window. Loading the new runtime first is also undef, because 1.2.5 and 1.2.0 io have no `fold_forwards/6`. Drop `read_forwards/3` in the next minor, when 1.3.0 is the upgrade source.
+- A supervisor with no shell keeps the runtime map in `sql_stream_store_actors_tree`. That process implements `format_status/1` and legacy `format_status/2`, so status hides the domain and the last message.
+- The dialect adapters `sql_stream_store_actors_postgres`, `sql_stream_store_actors_mysql`, `sql_stream_store_actors_mssql`, and `sql_stream_store_actors_sqlite` are 1.3.0. `format_status/1` hides `connect` in a printed cursor state.
 
 ## 1.2.5
 

@@ -19,7 +19,8 @@
     update_cursor_changes_bound/1,
     delete_supervisor_drops_cursor/1,
     delete_child_leaves_cursor/1,
-    missing_table_is_not_duplicate/1
+    missing_table_is_not_duplicate/1,
+    format_status_masks_connect/1
 ]).
 
 suite() ->
@@ -34,7 +35,8 @@ all() ->
         update_cursor_changes_bound,
         delete_supervisor_drops_cursor,
         delete_child_leaves_cursor,
-        missing_table_is_not_duplicate
+        missing_table_is_not_duplicate,
+        format_status_masks_connect
     ].
 
 init_per_testcase(Case, Config) ->
@@ -193,3 +195,10 @@ delete_db(Path) when is_list(Path) ->
     ok;
 delete_db(_) ->
     ok.
+
+format_status_masks_connect(Config) ->
+    {cursor, Mod, State} = cursor(Config),
+    true = is_function(maps:get(connect, State), 0),
+    Formatted = Mod:format_status(#{state => State}),
+    masked = maps:get(connect, maps:get(state, Formatted)),
+    false = maps:get(connect, maps:get(state, Formatted)) =:= maps:get(connect, State).

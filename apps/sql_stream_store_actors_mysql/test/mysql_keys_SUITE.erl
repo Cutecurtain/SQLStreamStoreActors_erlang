@@ -37,6 +37,15 @@ all() ->
     [prefix_ids_are_two_key_rows].
 
 init_per_testcase(_Case, Config) ->
+    try
+        start_keys(Config)
+    catch
+        Class:Reason:Stack ->
+            remove_mysql_container(),
+            erlang:raise(Class, Reason, Stack)
+    end.
+
+start_keys(Config) ->
     {ok, _} = application:ensure_all_started(sql_stream_store_mysql),
     {ok, _} = application:ensure_all_started(sql_stream_store_crypto),
     {ok, _} = application:ensure_all_started(sql_stream_store_crypto_mysql),
@@ -50,6 +59,15 @@ init_per_testcase(_Case, Config) ->
     {ok, Store} = sql_stream_store_crypto:start_link(Inner, #{keys => Keys}),
     ok = sql_stream_store_crypto:ensure_schema(Store),
     [{fixture, Fixture}, {keys, Keys}, {store, Store}, {connect, Connect} | Config].
+
+remove_mysql_container() ->
+    try sql_stream_store_mysql_container:remove_if_used() of
+        _ -> ok
+    catch
+        _:_ -> ok
+    end,
+    os:cmd("docker rm -f sql-stream-store-tests-mysql >/dev/null 2>&1"),
+    ok.
 
 end_per_testcase(_Case, Config) ->
     _ = sql_stream_store:dispose(?config(store, Config)),
