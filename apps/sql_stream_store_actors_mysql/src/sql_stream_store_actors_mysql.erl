@@ -16,7 +16,7 @@
 
 -behaviour(sql_stream_store_actors_cursor).
 
--export([start_link/1, exec/3, exec_script/2]).
+-export([start_link/1, exec/3, exec_script/2, format_status/1]).
 
 -define(NAMES, <<"SET NAMES utf8mb4">>).
 %% mysql 1.9.1 on MySQL 5.6.51. Spiked. Do not match SQLSTATE 23000:
@@ -189,3 +189,26 @@ strip_line(Line) ->
         {Pos, _} ->
             <<(binary:part(Line, 0, Pos))/binary, "\n">>
     end.
+
+%% The adapter is not a process. A printed cursor state still holds
+%% `connect`, and that fun can close over a password. Hide it.
+-spec format_status(map()) -> map().
+format_status(Status) when is_map(Status) ->
+    maps:map(fun mask_status_field/2, Status).
+
+mask_status_field(state, State) ->
+    mask_connect(State);
+mask_status_field(connect, _Connect) ->
+    masked;
+mask_status_field(_Key, Value) ->
+    Value.
+
+mask_connect(State) when is_map(State) ->
+    case maps:is_key(connect, State) of
+        true ->
+            State#{connect => masked};
+        false ->
+            State
+    end;
+mask_connect(_State) ->
+    masked.

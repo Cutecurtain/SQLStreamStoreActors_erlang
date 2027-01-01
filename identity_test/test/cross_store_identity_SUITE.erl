@@ -35,9 +35,15 @@ all() ->
     [same_actor_on_every_store].
 
 init_per_suite(Config) ->
-    ok = compile_support(),
-    ok = start_apps(),
-    Config.
+    try
+        ok = compile_support(),
+        ok = start_apps(),
+        Config
+    catch
+        Class:Reason:Stack ->
+            remove_containers(),
+            erlang:raise(Class, Reason, Stack)
+    end.
 
 end_per_suite(Config) ->
     remove_containers(),

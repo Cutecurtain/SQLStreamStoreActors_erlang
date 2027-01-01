@@ -24,7 +24,8 @@
     second_insert_is_duplicate/1,
     update_cursor_changes_bound/1,
     delete_supervisor_drops_cursor/1,
-    delete_child_leaves_cursor/1
+    delete_child_leaves_cursor/1,
+    format_status_masks_connect/1
 ]).
 
 %% Odd offsets from 2^53 are not exact in IEEE doubles. A float bind
@@ -43,7 +44,8 @@ all() ->
         second_insert_is_duplicate,
         update_cursor_changes_bound,
         delete_supervisor_drops_cursor,
-        delete_child_leaves_cursor
+        delete_child_leaves_cursor,
+        format_status_masks_connect
     ].
 
 %% Common Test calls `init_per_suite/1` when `end_per_suite/1` is
@@ -61,8 +63,18 @@ init_per_testcase(_Name, Config) ->
     catch
         Class:Reason:Stack ->
             _ = sql_stream_store_mssql_fixture:stop(Fixture),
+            remove_mssql_container(),
             erlang:raise(Class, Reason, Stack)
     end.
+
+remove_mssql_container() ->
+    try sql_stream_store_mssql_container:remove_if_used() of
+        _ -> ok
+    catch
+        _:_ -> ok
+    end,
+    os:cmd("docker rm -f sql-stream-store-tests-mssql >/dev/null 2>&1"),
+    ok.
 
 end_per_suite(_Config) ->
     sql_stream_store_mssql_container:remove_if_used(),
@@ -176,3 +188,10 @@ append(Store, StreamId, MessageId) ->
         }]
     ),
     ok.
+
+format_status_masks_connect(Config) ->
+    {cursor, Mod, State} = ?config(cursor, Config),
+    true = is_function(maps:get(connect, State), 0),
+    Formatted = Mod:format_status(#{state => State}),
+    masked = maps:get(connect, maps:get(state, Formatted)),
+    false = maps:get(connect, maps:get(state, Formatted)) =:= maps:get(connect, State).

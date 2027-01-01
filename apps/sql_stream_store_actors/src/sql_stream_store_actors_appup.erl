@@ -11,6 +11,10 @@
 %% accepts both the wrap and a bare domain from a handler that has
 %% not been updated yet. Downgrade updates the handler first, then
 %% loads the older runtime.
+%%
+%% Upgrade loads io before runtime. The 1.2.5 runtime still calls
+%% `read_forwards/3`, which 1.3.0 io still exports. Downgrade loads
+%% runtime before io. The 1.3.0 runtime calls `fold_forwards/6`.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -29,9 +33,12 @@ upgrade() ->
 -spec downgrade() -> [term()].
 downgrade() ->
     Extra = sql_stream_store_actors_runtime:library_extra(),
-    %% io before runtime. The 1.2.5 runtime calls read_forwards/3.
+    %% Runtime before io. The 1.3.0 runtime calls fold_forwards/6.
+    %% Loading the old io first leaves that call undefined. The 1.3.0
+    %% io still exports read_forwards/3, so the old runtime can run
+    %% until the old io is loaded.
     [update(Mod, Extra) || Mod <- updated_handler_first()] ++
-        [load(sql_stream_store_actors_io), load(sql_stream_store_actors_runtime)] ++
+        [load(sql_stream_store_actors_runtime), load(sql_stream_store_actors_io)] ++
         [load(Mod) || Mod <- loaded_rest()].
 
 updated() ->

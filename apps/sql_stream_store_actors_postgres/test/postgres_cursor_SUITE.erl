@@ -25,7 +25,8 @@
     second_insert_is_duplicate/1,
     update_cursor_changes_the_bound/1,
     delete_supervisor_cascades/1,
-    delete_child_leaves_cursor/1
+    delete_child_leaves_cursor/1,
+    format_status_masks_connect/1
 ]).
 
 -define(MESSAGE_ID, <<"00000000-0000-0000-0000-000000000001">>).
@@ -43,7 +44,8 @@ all() ->
         second_insert_is_duplicate,
         update_cursor_changes_the_bound,
         delete_supervisor_cascades,
-        delete_child_leaves_cursor
+        delete_child_leaves_cursor,
+        format_status_masks_connect
     ].
 
 init_per_suite(Config) ->
@@ -144,8 +146,18 @@ start(Config, Ensure) ->
     catch
         Class:Reason:Stack ->
             _ = sql_stream_store_postgres_fixture:stop(Fixture),
+            remove_postgres_container(),
             erlang:raise(Class, Reason, Stack)
     end.
+
+remove_postgres_container() ->
+    try sql_stream_store_postgres_container:remove_if_used() of
+        _ -> ok
+    catch
+        _:_ -> ok
+    end,
+    os:cmd("docker rm -f sql-stream-store-tests-postgres >/dev/null 2>&1"),
+    ok.
 
 started(Config, Fixture, Ensure) ->
     Database = maps:get(database, Fixture),
@@ -165,6 +177,13 @@ started(Config, Fixture, Ensure) ->
             ok
     end,
     [{fixture, Fixture}, {cursor, Cursor}, {store, maps:get(store, Fixture)} | Config].
+
+format_status_masks_connect(Config) ->
+    {cursor, Mod, State} = ?config(cursor, Config),
+    true = is_function(maps:get(connect, State), 0),
+    Formatted = Mod:format_status(#{state => State}),
+    masked = maps:get(connect, maps:get(state, Formatted)),
+    false = maps:get(connect, maps:get(state, Formatted)) =:= maps:get(connect, State).
 
 append(Store, StreamId) ->
     {ok, #append_result{}} = sql_stream_store:append_to_stream(

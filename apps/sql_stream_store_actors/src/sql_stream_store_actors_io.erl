@@ -111,8 +111,11 @@ first_forwards(Store, Id, From, Page) when is_integer(From), is_integer(Page), P
             {error, {bad_page, Other}}
     end.
 
-%% Kept so a 1.2.5 runtime can still call this module while a relup
-%% has loaded the new io and not yet loaded the new runtime.
+%% Kept through 1.3.0. A 1.2.5 or 1.2.0 runtime still calls this
+%% after the new io is loaded and before the new runtime is loaded.
+%% Removing it in 1.3.0 is an undef window: the old io has no
+%% `fold_forwards/6`, so loading runtime first is also undef.
+%% Drop this in the next minor, when 1.3.0 is the upgrade source.
 -spec read_forwards(sql_stream_store:store(), binary(), integer()) ->
     {ok, [#stream_message{}], not_found | empty | {integer(), integer()}} | {error, term()}.
 read_forwards(Store, Id, From) when is_integer(From) ->

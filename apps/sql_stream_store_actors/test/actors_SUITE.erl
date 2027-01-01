@@ -50,6 +50,7 @@
     with_domain_keeps_last_copy_when_handler_gone/1,
     format_status_hides_secret_on_crash/1,
     format_status_default_hides_secret_on_crash/1,
+    format_status_pure_supervisor_hides_secret/1,
     domain_gone_after_normal_stop/1,
     domain_gone_after_shutdown/1,
     domain_gone_after_kill/1,
@@ -98,7 +99,13 @@
     live_commit_across_page_matches_replay/1,
     live_and_replay_agree_for_page_sizes/1,
     appup_loads_io_before_runtime/1,
-    relup_downgrade_to_1_2_5_keeps_actor/1
+    relup_downgrade_to_1_2_5_keeps_actor/1,
+    relup_from_1_2_0_keeps_active_actor/1,
+    relup_downgrade_to_1_2_0_keeps_actor/1,
+    relup_upgrade_window_from_1_2_5_keeps_command/1,
+    relup_upgrade_window_from_1_2_0_keeps_command/1,
+    relup_downgrade_window_to_1_2_5_keeps_command/1,
+    relup_downgrade_window_to_1_2_0_keeps_command/1
 ]).
 
 all() ->
@@ -135,6 +142,7 @@ all() ->
         with_domain_keeps_last_copy_when_handler_gone,
         format_status_hides_secret_on_crash,
         format_status_default_hides_secret_on_crash,
+        format_status_pure_supervisor_hides_secret,
         domain_gone_after_normal_stop,
         domain_gone_after_shutdown,
         domain_gone_after_kill,
@@ -183,7 +191,13 @@ all() ->
         live_commit_across_page_matches_replay,
         live_and_replay_agree_for_page_sizes,
         appup_loads_io_before_runtime,
-        relup_downgrade_to_1_2_5_keeps_actor
+        relup_downgrade_to_1_2_5_keeps_actor,
+        relup_from_1_2_0_keeps_active_actor,
+        relup_downgrade_to_1_2_0_keeps_actor,
+        relup_upgrade_window_from_1_2_5_keeps_command,
+        relup_upgrade_window_from_1_2_0_keeps_command,
+        relup_downgrade_window_to_1_2_5_keeps_command,
+        relup_downgrade_window_to_1_2_0_keeps_command
     ].
 
 init_per_testcase(_Case, Config) ->
@@ -579,8 +593,8 @@ appup_loads_io_before_runtime(Config) ->
     Down = sql_stream_store_actors_appup:downgrade(),
     true = index_of_load(sql_stream_store_actors_io, Up) <
         index_of_load(sql_stream_store_actors_runtime, Up),
-    true = index_of_load(sql_stream_store_actors_io, Down) <
-        index_of_load(sql_stream_store_actors_runtime, Down).
+    true = index_of_load(sql_stream_store_actors_runtime, Down) <
+        index_of_load(sql_stream_store_actors_io, Down).
 
 %% A live 1.2.5 actor must survive a relup to 1.3.0. Fold must stay
 %% the bare domain, not `{domain, Domain}`.
@@ -768,6 +782,24 @@ format_status_hides_secret_on_crash(Config) ->
 %% No user `format_status`. The shell default still hides the secret.
 format_status_default_hides_secret_on_crash(Config) ->
     assert_secret_hidden(Config, <<"secret-plain">>, actors_secret_plain).
+
+%% A supervisor with no `handle_call/3` keeps the runtime map in the
+%% registered tree. That process must hide the seed the same way.
+format_status_pure_supervisor_hides_secret(Config) ->
+    World = world(Config),
+    Secret = actors_secret:secret(),
+    {ok, Pid} = actors_ct:start(World, #{
+        id => <<"secret-pure">>,
+        module => actors_pure,
+        register => none,
+        args => #{secret => Secret}
+    }),
+    Domain = sql_stream_store_actors:fold(Pid),
+    true = contains_secret(Domain, Secret),
+    Status = sys:get_status(Pid),
+    false = contains_secret(Status, Secret),
+    true = is_pid(Pid),
+    ok = sql_stream_store_actors:close(Pid).
 
 %% Normal stop runs terminate. No domain copy may remain, and no
 %% other process may read one.
@@ -1803,6 +1835,18 @@ apply_instruction(Peer, {load_module, Mod, _, _, _}) ->
             ok
     end;
 apply_instruction(Peer, {update, Mod, {advanced, Extra}, _, _, _}) ->
+    %% A real relup loads the module before change_code. Without that,
+    %% the process keeps the old callback. 1.2.5 unwraps `{domain, _}`,
+    %% so a missed handler reload is invisible there. 1.2.0 does not.
+    _ = peer:call(Peer, code, soft_purge, [Mod]),
+    case peer:call(Peer, code, load_file, [Mod]) of
+        {module, Mod} ->
+            ok;
+        {error, not_purged} ->
+            true = peer:call(Peer, code, purge, [Mod]),
+            {module, Mod} = peer:call(Peer, code, load_file, [Mod]),
+            ok
+    end,
     Pids = peer:call(Peer, erlang, processes, []),
     lists:foreach(fun(Pid) ->
         case peer:call(Peer, erlang, check_process_code, [Pid, Mod]) of
@@ -1882,6 +1926,162 @@ apply_downgrade_on(Peer, OldEbin) ->
         apply_instruction(Peer, Instruction)
     end, sql_stream_store_actors_appup:downgrade()),
     ok.
+
+relup_from_1_2_0_keeps_active_actor(Config) ->
+    relup_keep_actor(Config, "v1.2.0", "actors-1.2.0").
+
+relup_downgrade_to_1_2_0_keeps_actor(Config) ->
+    relup_downgrade_tag(Config, "v1.2.0", "actors-downgrade-1.2.0").
+
+relup_upgrade_window_from_1_2_5_keeps_command(Config) ->
+    relup_upgrade_window(Config, "v1.2.5", "actors-window-up-1.2.5").
+
+relup_upgrade_window_from_1_2_0_keeps_command(Config) ->
+    relup_upgrade_window(Config, "v1.2.0", "actors-window-up-1.2.0").
+
+relup_downgrade_window_to_1_2_5_keeps_command(Config) ->
+    relup_downgrade_window(Config, "v1.2.5", "actors-window-down-1.2.5").
+
+relup_downgrade_window_to_1_2_0_keeps_command(Config) ->
+    relup_downgrade_window(Config, "v1.2.0", "actors-window-down-1.2.0").
+
+relup_keep_actor(Config, Tag, Dir) ->
+    case code:ensure_loaded(sql_stream_store_in_memory_store) of
+        {module, sql_stream_store_in_memory_store} ->
+            relup_keep_actor_peer(Config, Tag, Dir);
+        {error, _} ->
+            {skip, "relup peer needs the in-memory store"}
+    end.
+
+relup_keep_actor_peer(Config, Tag, Dir) ->
+    Priv = ?config(priv_dir, Config),
+    Old = filename:join(Priv, Dir),
+    ok = compile_actors_tag(Tag, Old),
+    Paths = peer_paths(Old),
+    {ok, Peer, _Node} = peer:start_link(#{
+        connection => standard_io,
+        args => lists:append([["-pa", Path] || Path <- Paths])
+    }),
+    try
+        World = peer:call(Peer, ?MODULE, start_local_world, []),
+        Pid = start_peer_actor(Peer, World),
+        ok = peer:call(Peer, sql_stream_store_actors, command, [Pid, {add, 3}]),
+        3 = peer:call(Peer, sql_stream_store_actors, fold, [Pid]),
+        ok = apply_upgrade_on(Peer, code:lib_dir(sql_stream_store_actors)),
+        true = peer:call(Peer, erlang, is_process_alive, [Pid]),
+        3 = peer:call(Peer, sql_stream_store_actors, fold, [Pid]),
+        ok = peer:call(Peer, sql_stream_store_actors, command, [Pid, {add, 1}]),
+        4 = peer:call(Peer, sql_stream_store_actors, fold, [Pid])
+    after
+        peer:stop(Peer)
+    end.
+
+relup_downgrade_tag(Config, Tag, Dir) ->
+    case code:ensure_loaded(sql_stream_store_in_memory_store) of
+        {module, sql_stream_store_in_memory_store} ->
+            relup_downgrade_peer(Config, Tag, Dir);
+        {error, _} ->
+            {skip, "relup peer needs the in-memory store"}
+    end.
+
+relup_downgrade_peer(Config, Tag, Dir) ->
+    Priv = ?config(priv_dir, Config),
+    Old = filename:join(Priv, Dir),
+    ok = compile_actors_tag(Tag, Old),
+    Paths = peer_paths(Old),
+    {ok, Peer, _Node} = peer:start_link(#{
+        connection => standard_io,
+        args => lists:append([["-pa", Path] || Path <- Paths])
+    }),
+    try
+        World = peer:call(Peer, ?MODULE, start_local_world, []),
+        Pid = start_peer_actor(Peer, World),
+        ok = peer:call(Peer, sql_stream_store_actors, command, [Pid, {add, 2}]),
+        ok = apply_upgrade_on(Peer, code:lib_dir(sql_stream_store_actors)),
+        2 = peer:call(Peer, sql_stream_store_actors, fold, [Pid]),
+        ok = apply_downgrade_on(Peer, Old),
+        true = peer:call(Peer, erlang, is_process_alive, [Pid]),
+        2 = peer:call(Peer, sql_stream_store_actors, fold, [Pid]),
+        ok = peer:call(Peer, sql_stream_store_actors, command, [Pid, {add, 1}]),
+        3 = peer:call(Peer, sql_stream_store_actors, fold, [Pid])
+    after
+        peer:stop(Peer)
+    end.
+
+%% Load only the first io/runtime step. A live command in that window
+%% must not hit undef.
+relup_upgrade_window(Config, Tag, Dir) ->
+    case code:ensure_loaded(sql_stream_store_in_memory_store) of
+        {module, sql_stream_store_in_memory_store} ->
+            relup_upgrade_window_peer(Config, Tag, Dir);
+        {error, _} ->
+            {skip, "relup peer needs the in-memory store"}
+    end.
+
+relup_upgrade_window_peer(Config, Tag, Dir) ->
+    Priv = ?config(priv_dir, Config),
+    Old = filename:join(Priv, Dir),
+    ok = compile_actors_tag(Tag, Old),
+    Paths = peer_paths(Old),
+    {ok, Peer, _Node} = peer:start_link(#{
+        connection => standard_io,
+        args => lists:append([["-pa", Path] || Path <- Paths])
+    }),
+    try
+        World = peer:call(Peer, ?MODULE, start_local_world, []),
+        Pid = start_peer_actor(Peer, World),
+        ok = peer:call(Peer, sql_stream_store_actors, command, [Pid, {add, 2}]),
+        true = peer:call(Peer, code, add_patha, [filename:join(code:lib_dir(sql_stream_store_actors), "ebin")]),
+        ok = apply_instruction(Peer, hd(sql_stream_store_actors_appup:upgrade())),
+        ok = peer:call(Peer, sql_stream_store_actors, command, [Pid, {add, 1}]),
+        3 = peer:call(Peer, sql_stream_store_actors, fold, [Pid]),
+        ok = apply_upgrade_on(Peer, code:lib_dir(sql_stream_store_actors)),
+        ok = peer:call(Peer, sql_stream_store_actors, command, [Pid, {add, 1}]),
+        4 = peer:call(Peer, sql_stream_store_actors, fold, [Pid])
+    after
+        peer:stop(Peer)
+    end.
+
+relup_downgrade_window(Config, Tag, Dir) ->
+    case code:ensure_loaded(sql_stream_store_in_memory_store) of
+        {module, sql_stream_store_in_memory_store} ->
+            relup_downgrade_window_peer(Config, Tag, Dir);
+        {error, _} ->
+            {skip, "relup peer needs the in-memory store"}
+    end.
+
+relup_downgrade_window_peer(Config, Tag, Dir) ->
+    Priv = ?config(priv_dir, Config),
+    Old = filename:join(Priv, Dir),
+    ok = compile_actors_tag(Tag, Old),
+    Paths = peer_paths(Old),
+    {ok, Peer, _Node} = peer:start_link(#{
+        connection => standard_io,
+        args => lists:append([["-pa", Path] || Path <- Paths])
+    }),
+    try
+        World = peer:call(Peer, ?MODULE, start_local_world, []),
+        Pid = start_peer_actor(Peer, World),
+        ok = peer:call(Peer, sql_stream_store_actors, command, [Pid, {add, 2}]),
+        ok = apply_upgrade_on(Peer, code:lib_dir(sql_stream_store_actors)),
+        true = peer:call(Peer, code, add_patha, [Old]),
+        ok = apply_until_first_load(Peer, sql_stream_store_actors_appup:downgrade()),
+        ok = peer:call(Peer, sql_stream_store_actors, command, [Pid, {add, 1}]),
+        3 = peer:call(Peer, sql_stream_store_actors, fold, [Pid]),
+        ok = apply_downgrade_on(Peer, Old),
+        ok = peer:call(Peer, sql_stream_store_actors, command, [Pid, {add, 1}]),
+        4 = peer:call(Peer, sql_stream_store_actors, fold, [Pid])
+    after
+        peer:stop(Peer)
+    end.
+
+apply_until_first_load(_Peer, []) ->
+    error(no_load_module);
+apply_until_first_load(Peer, [{load_module, _, _, _, _} = Instruction | _]) ->
+    apply_instruction(Peer, Instruction);
+apply_until_first_load(Peer, [Instruction | Rest]) ->
+    ok = apply_instruction(Peer, Instruction),
+    apply_until_first_load(Peer, Rest).
 
 %% More events than several default pages. Restart must land on the
 %% same fold as a stream that never crossed a page.

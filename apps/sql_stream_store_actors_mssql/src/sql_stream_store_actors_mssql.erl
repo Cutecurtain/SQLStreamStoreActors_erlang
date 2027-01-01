@@ -32,7 +32,7 @@
     {odbc, disconnect, 1}
 ]}).
 
--export([start_link/1, exec/3, exec_script/2]).
+-export([start_link/1, exec/3, exec_script/2, format_status/1]).
 
 -define(TIMEOUT, 30000).
 
@@ -491,3 +491,26 @@ error_text(List) when is_list(List) ->
     List;
 error_text(Other) ->
     lists:flatten(io_lib:format("~p", [Other])).
+
+%% The adapter is not a process. A printed cursor state still holds
+%% `connect`, and that fun can close over a password. Hide it.
+-spec format_status(map()) -> map().
+format_status(Status) when is_map(Status) ->
+    maps:map(fun mask_status_field/2, Status).
+
+mask_status_field(state, State) ->
+    mask_connect(State);
+mask_status_field(connect, _Connect) ->
+    masked;
+mask_status_field(_Key, Value) ->
+    Value.
+
+mask_connect(State) when is_map(State) ->
+    case maps:is_key(connect, State) of
+        true ->
+            State#{connect => masked};
+        false ->
+            State
+    end;
+mask_connect(_State) ->
+    masked.
