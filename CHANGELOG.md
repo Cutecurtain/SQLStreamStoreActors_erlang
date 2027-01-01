@@ -13,6 +13,10 @@
 - The dialect adapters `sql_stream_store_actors_postgres`, `sql_stream_store_actors_mysql`, `sql_stream_store_actors_mssql`, and `sql_stream_store_actors_sqlite` are 1.3.0. Each has `.appup` from 1.2.0, up and down. Those packages stayed at 1.2.0 through actors 1.2.5, so there is no 1.2.5 adapter path. The adapter is not a process. The instruction is `load_module`.
 - Adapter `start_link/1`, `exec/3`, and `exec_script/2` errors do not include the connect fun, the option map, the cursor state, or bind parameters. Those terms can close over a password or carry payload.
 - Adapters are not processes, so OTP does not call their `format_status/1`. Actor and tree status already hide the runtime map, including the cursor. A caller that prints a cursor state can call the adapter `format_status/1` to hide `connect`.
+- Postgres `exec/3` and `exec_script/2` query errors are `{error, {SQLSTATE, Codename}}`. Message and Extra are dropped. Postgres DETAIL often contains `Failing row contains (...)`, which can be payload. A unique violation on `insert_cursor` is still the atom `duplicate`. A driver atom such as `closed` stays `{error, closed}`. Any other driver term is `{error, query_failed}`. An unexpected query result is `{error, unexpected_result}`.
+- A Postgres connect fun that returns neither `{ok, Conn}` nor `{error, Reason}` is `{error, bad_connect}`. The return value is not included. A SQLite connect fun that does the same is `{error, unexpected_connect}`.
+- SQLite `start_link/1` with a bad option map returns `{error, bad_options}`, the same atom as the other adapters. It no longer returns `{error, badarg}`.
+- Ephemeral Ticket's store factory forwards `{error, Reason}` from `sql_stream_store_actors_sqlite:start_link/1` and from the Postgres adapter. It does not match `badarg`. A caller that matches `{error, badarg}` from the SQLite adapter must match `{error, bad_options}`. A caller that matches the epgsql tuple, `{bad_connect, Other}`, or `{unexpected_connect, Other}` must use the forms above.
 
 ## 1.2.5
 

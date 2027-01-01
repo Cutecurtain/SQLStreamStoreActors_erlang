@@ -17,7 +17,9 @@
 %% `insert_cursor`, not `duplicate`. A zero-row `RETURNING` is that
 %% same count. Do not map it to `duplicate`. SQLSTATE `23505`
 %% (`unique_violation` in epgsql 4.7.1's `#error{}` tuple) is the atom
-%% `duplicate`. Any other error stays `{error, Reason}`.
+%% `duplicate`. Any other query error is `{error, {SQLSTATE, Codename}}`.
+%% Message and Extra are dropped. Postgres DETAIL often contains
+%% `Failing row contains (...)`, which can be payload.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -121,10 +123,10 @@ query_result({error, Reason}) ->
         true ->
             duplicate;
         false ->
-            {error, Reason}
+            mask_error(Reason)
     end;
-query_result(Other) ->
-    {error, {unexpected_result, Other}}.
+query_result(_Other) ->
+    {error, unexpected_result}.
 
 %% Spiked on epgsql 4.7.1. The record is not included; the header is not
 %% on the default code path. Shape:
@@ -219,11 +221,25 @@ script_result({ok, _, _}) ->
 script_result({ok, _, _, _}) ->
     ok;
 script_result({error, Reason}) ->
-    {error, Reason};
+    mask_error(Reason);
 script_result(Results) when is_list(Results) ->
     script_results(Results);
-script_result(Other) ->
-    {error, Other}.
+script_result(_Other) ->
+    {error, unexpected_result}.
+
+%% Keep SQLSTATE and the code name. Drop severity, message, and extra.
+%% A driver atom such as `closed` stays. Anything else is `query_failed`.
+mask_error({error, _Severity, Code, Codename, _Message, _Extra}) when is_binary(Code) ->
+    {error, {Code, safe_codename(Codename)}};
+mask_error(Reason) when is_atom(Reason) ->
+    {error, Reason};
+mask_error(_Reason) ->
+    {error, query_failed}.
+
+safe_codename(Codename) when is_atom(Codename) ->
+    Codename;
+safe_codename(_Codename) ->
+    unknown.
 
 script_results([]) ->
     ok;
@@ -249,8 +265,8 @@ with_connection(Connect, Fun) ->
             end;
         {error, _} = Error ->
             Error;
-        Other ->
-            {error, {bad_connect, Other}}
+        _Other ->
+            {error, bad_connect}
     end.
 
 close_quietly(Conn) ->

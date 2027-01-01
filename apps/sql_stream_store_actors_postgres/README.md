@@ -54,7 +54,7 @@ ok = sql_stream_store_actors_cursor:ensure_schema(Cursor),
 
 `schema` defaults to `<<"dbo">>`. `start_link/1` puts `app => sql_stream_store_actors_postgres` in the state. The machine loads `priv/actor_supervisor_cursor.sql` from that application. The callback is in [sql_stream_store_actors](../sql_stream_store_actors/README.md). `ensure_schema/1` creates the cursor table. It does not create `streams`.
 
-The adapter is not a process, so OTP does not call `format_status/1`. Actor and tree status already hide the runtime map, including the cursor. A caller that prints a cursor state can call `format_status/1` to hide `connect`. That fun can close over a password. `start_link/1` and `exec/3` errors do not include the connect fun, the option map, or bind parameters.
+The adapter is not a process, so OTP does not call `format_status/1`. Actor and tree status already hide the runtime map, including the cursor. A caller that prints a cursor state can call `format_status/1` to hide `connect`. That fun can close over a password. `start_link/1` and `exec/3` errors do not include the connect fun, the option map, or bind parameters. A query error is `{error, {SQLSTATE, Codename}}`. Message and Extra are dropped. A connect fun that returns neither `{ok, Conn}` nor `{error, Reason}` is `{error, bad_connect}`.
 
 1.3.0 upgrades the 1.2.0 adapter with `.appup`. The instruction is `load_module`.
 

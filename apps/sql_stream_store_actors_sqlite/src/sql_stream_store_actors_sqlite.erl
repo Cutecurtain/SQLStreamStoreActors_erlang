@@ -28,14 +28,14 @@
 -define(SQLITE_CONSTRAINT, 19).
 
 -spec start_link(#{connect := fun(() -> {ok, term()} | {error, term()})}) ->
-    {ok, {cursor, module(), map()}} | {error, term()}.
+    {ok, {cursor, module(), map()}} | {error, bad_options}.
 start_link(#{connect := Fun}) when is_function(Fun, 0) ->
     {ok, {cursor, ?MODULE, #{
         app => sql_stream_store_actors_sqlite,
         connect => Fun
     }}};
 start_link(_Other) ->
-    {error, badarg}.
+    {error, bad_options}.
 
 -spec exec(map(), binary(), [sql_stream_store_actors_cursor:param()]) ->
     {ok, sql_stream_store_actors_cursor:rows()} |
@@ -72,8 +72,8 @@ with_conn(#{connect := Fun}, Body) when is_function(Fun, 0), is_function(Body, 1
             end;
         {error, _} = Error ->
             Error;
-        Other ->
-            {error, {unexpected_connect, Other}}
+        _Other ->
+            {error, unexpected_connect}
     end;
 with_conn(_State, _Body) ->
     {error, bad_args}.
