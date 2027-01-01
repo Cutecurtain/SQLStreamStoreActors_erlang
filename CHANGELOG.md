@@ -10,7 +10,9 @@
 - A commit of several events is notified in stream order. The previous page fold reversed that batch.
 - `read_forwards/3` stays in 1.3.0. A 1.2.5 or 1.2.0 runtime still calls it after the new io is loaded and before the new runtime is loaded. Removing it now is an undef window. Loading the new runtime first is also undef, because 1.2.5 and 1.2.0 io have no `fold_forwards/6`. Drop `read_forwards/3` in the next minor, when 1.3.0 is the upgrade source.
 - A supervisor with no shell keeps the runtime map in `sql_stream_store_actors_tree`. That process implements `format_status/1` and legacy `format_status/2`, so status hides the domain and the last message.
-- The dialect adapters `sql_stream_store_actors_postgres`, `sql_stream_store_actors_mysql`, `sql_stream_store_actors_mssql`, and `sql_stream_store_actors_sqlite` are 1.3.0. `format_status/1` hides `connect` in a printed cursor state.
+- The dialect adapters `sql_stream_store_actors_postgres`, `sql_stream_store_actors_mysql`, `sql_stream_store_actors_mssql`, and `sql_stream_store_actors_sqlite` are 1.3.0. Each has `.appup` from 1.2.0, up and down. Those packages stayed at 1.2.0 through actors 1.2.5, so there is no 1.2.5 adapter path. The adapter is not a process. The instruction is `load_module`.
+- Adapter `start_link/1`, `exec/3`, and `exec_script/2` errors do not include the connect fun, the option map, the cursor state, or bind parameters. Those terms can close over a password or carry payload.
+- Adapters are not processes, so OTP does not call their `format_status/1`. Actor and tree status already hide the runtime map, including the cursor. A caller that prints a cursor state can call the adapter `format_status/1` to hide `connect`.
 
 ## 1.2.5
 

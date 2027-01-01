@@ -25,7 +25,9 @@
     update_cursor_changes_bound/1,
     delete_supervisor_drops_cursor/1,
     delete_child_leaves_cursor/1,
-    format_status_masks_connect/1
+    format_status_masks_connect/1,
+    errors_hide_connect_and_params/1,
+    appup_from_1_2_0/1
 ]).
 
 %% Odd offsets from 2^53 are not exact in IEEE doubles. A float bind
@@ -45,7 +47,9 @@ all() ->
         update_cursor_changes_bound,
         delete_supervisor_drops_cursor,
         delete_child_leaves_cursor,
-        format_status_masks_connect
+        format_status_masks_connect,
+        errors_hide_connect_and_params,
+        appup_from_1_2_0
     ].
 
 %% Common Test calls `init_per_suite/1` when `end_per_suite/1` is
@@ -195,3 +199,50 @@ format_status_masks_connect(Config) ->
     Formatted = Mod:format_status(#{state => State}),
     masked = maps:get(connect, maps:get(state, Formatted)),
     false = maps:get(connect, maps:get(state, Formatted)) =:= maps:get(connect, State).
+
+errors_hide_connect_and_params(Config) ->
+    Secret = <<"cursor-option-secret">>,
+    Payload = <<"cursor-payload-secret">>,
+    Connect = fun() -> Secret, {error, unused} end,
+    {error, StartReason} = sql_stream_store_actors_mssql:start_link(#{
+        connect => not_a_fun,
+        password => Secret
+    }),
+    false = contains_term(StartReason, Secret),
+    false = contains_term(StartReason, Connect),
+    {cursor, Mod, State} = ?config(cursor, Config),
+    {error, ExecReason} = Mod:exec(State, not_sql, [{text, Payload}]),
+    false = contains_term(ExecReason, Payload),
+    false = contains_term(ExecReason, maps:get(connect, State)),
+    {error, ParamReason} = Mod:exec(State, <<"select 1">>, [Payload]),
+    false = contains_term(ParamReason, Payload).
+
+appup_from_1_2_0(_Config) ->
+    Path = appup_path(),
+    {ok, [{"1.3.0", Up, Down}]} = file:consult(Path),
+    Load = {load_module, sql_stream_store_actors_mssql, soft_purge, soft_purge, []},
+    [{"1.2.0", [Load]}] = Up,
+    [{"1.2.0", [Load]}] = Down.
+
+appup_path() ->
+    Src = filename:join([
+        filename:dirname(filename:dirname(code:which(?MODULE))),
+        "src",
+        "sql_stream_store_actors_mssql.appup"
+    ]),
+    case filelib:is_file(Src) of
+        true ->
+            Src;
+        false ->
+            filename:join([
+                code:lib_dir(sql_stream_store_actors_mssql),
+                "ebin",
+                "sql_stream_store_actors_mssql.appup"
+            ])
+    end.
+
+contains_term(Term, Needle) ->
+    Bin = iolist_to_binary(io_lib:format("~0p", [Term])),
+    Need = iolist_to_binary(io_lib:format("~0p", [Needle])),
+    binary:match(Bin, Need) =/= nomatch orelse
+        (is_binary(Needle) andalso binary:match(Bin, Needle) =/= nomatch).

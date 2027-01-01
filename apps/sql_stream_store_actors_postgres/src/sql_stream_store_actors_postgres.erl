@@ -47,10 +47,10 @@ start_link(Opts) when is_map(Opts) ->
                     Error
             end;
         _ ->
-            {error, {bad_options, Opts}}
+            {error, bad_options}
     end;
-start_link(Opts) ->
-    {error, {bad_options, Opts}}.
+start_link(_Opts) ->
+    {error, bad_options}.
 
 -spec exec(map(), binary(), [sql_stream_store_actors_cursor:param()]) ->
     {ok, sql_stream_store_actors_cursor:rows()}
@@ -66,16 +66,16 @@ exec(#{connect := Connect}, Sql, Params) when is_binary(Sql), is_list(Params) ->
         {error, _} = Error ->
             Error
     end;
-exec(State, Sql, Params) ->
-    {error, {bad_args, State, Sql, Params}}.
+exec(_State, _Sql, _Params) ->
+    {error, bad_args}.
 
 -spec exec_script(map(), binary()) -> ok | {error, term()}.
 exec_script(#{connect := Connect}, Sql) when is_binary(Sql) ->
     with_connection(Connect, fun(Conn) ->
         script_result(epgsql:squery(Conn, Sql))
     end);
-exec_script(State, Sql) ->
-    {error, {bad_args, State, Sql}}.
+exec_script(_State, _Sql) ->
+    {error, bad_args}.
 
 schema(Opts) ->
     case maps:get(schema, Opts, <<"dbo">>) of
@@ -94,8 +94,8 @@ bind_params([{text, Bin} | Rest], Types, Values) when is_binary(Bin) ->
     bind_params(Rest, [varchar | Types], [Bin | Values]);
 bind_params([{int, N} | Rest], Types, Values) when is_integer(N) ->
     bind_params(Rest, [int8 | Types], [N | Values]);
-bind_params([Other | _], _Types, _Values) ->
-    {error, {bad_param, Other}}.
+bind_params([_Other | _], _Types, _Values) ->
+    {error, bad_param}.
 
 %% Run the statement text. Do not choose SQL from an op name.
 query(Conn, Sql, Types, Values) ->
@@ -262,8 +262,10 @@ close_quietly(Conn) ->
             ok
     end.
 
-%% The adapter is not a process. A printed cursor state still holds
-%% `connect`, and that fun can close over a password. Hide it.
+%% The adapter is not a process, so OTP never calls this. A caller
+%% that prints a cursor state can use it: `connect` can close over a
+%% password. Actor and tree `format_status` already hide the runtime
+%% map, including the cursor.
 -spec format_status(map()) -> map().
 format_status(Status) when is_map(Status) ->
     maps:map(fun mask_status_field/2, Status).

@@ -25,9 +25,11 @@
 -define(DUP_ENTRY, 1062).
 
 -spec start_link(#{connect := fun(() -> {ok, pid()} | {error, term()})}) ->
-    {ok, {cursor, module(), map()}}.
+    {ok, {cursor, module(), map()}} | {error, bad_options}.
 start_link(#{connect := Connect}) when is_function(Connect, 0) ->
-    {ok, {cursor, ?MODULE, #{app => ?MODULE, connect => Connect}}}.
+    {ok, {cursor, ?MODULE, #{app => ?MODULE, connect => Connect}}};
+start_link(_Opts) ->
+    {error, bad_options}.
 
 -spec exec(map(), binary(), [sql_stream_store_actors_cursor:param()]) ->
     {ok, sql_stream_store_actors_cursor:rows()}
@@ -42,13 +44,13 @@ exec(#{connect := Connect} = State, Sql, Params)
                 true ->
                     with_conn(State, fun(Conn) -> query(Conn, Sql, Values) end);
                 false ->
-                    {error, {bad_bind, Params}}
+                    {error, bad_bind}
             end;
         {error, _} = Error ->
             Error
     end;
-exec(_State, Sql, Params) ->
-    {error, {bad_call, Sql, Params}}.
+exec(_State, _Sql, _Params) ->
+    {error, bad_call}.
 
 -spec exec_script(map(), binary()) -> ok | {error, term()}.
 exec_script(#{connect := Connect} = State, Sql)
@@ -65,8 +67,8 @@ exec_script(#{connect := Connect} = State, Sql)
                 {error, Reason}
         end
     end);
-exec_script(_State, Sql) ->
-    {error, {bad_script, Sql}}.
+exec_script(_State, _Sql) ->
+    {error, bad_script}.
 
 %% Sibling `connection_opts/1` does not set a charset. The driver
 %% handshake on MySQL >= 5.5.3 asks for utf8mb4, but the connect fun
@@ -163,8 +165,8 @@ bind([{text, Bin} | Rest], Acc) when is_binary(Bin) ->
     bind(Rest, [Bin | Acc]);
 bind([{int, N} | Rest], Acc) when is_integer(N) ->
     bind(Rest, [integer_to_binary(N) | Acc]);
-bind([Other | _], _Acc) ->
-    {error, {bad_param, Other}}.
+bind([_Other | _], _Acc) ->
+    {error, bad_param}.
 
 integer_text(Bin) ->
     try
@@ -190,8 +192,10 @@ strip_line(Line) ->
             <<(binary:part(Line, 0, Pos))/binary, "\n">>
     end.
 
-%% The adapter is not a process. A printed cursor state still holds
-%% `connect`, and that fun can close over a password. Hide it.
+%% The adapter is not a process, so OTP never calls this. A caller
+%% that prints a cursor state can use it: `connect` can close over a
+%% password. Actor and tree `format_status` already hide the runtime
+%% map, including the cursor.
 -spec format_status(map()) -> map().
 format_status(Status) when is_map(Status) ->
     maps:map(fun mask_status_field/2, Status).

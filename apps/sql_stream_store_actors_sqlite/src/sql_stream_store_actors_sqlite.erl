@@ -34,8 +34,8 @@ start_link(#{connect := Fun}) when is_function(Fun, 0) ->
         app => sql_stream_store_actors_sqlite,
         connect => Fun
     }}};
-start_link(Other) ->
-    {error, {badarg, Other}}.
+start_link(_Other) ->
+    {error, badarg}.
 
 -spec exec(map(), binary(), [sql_stream_store_actors_cursor:param()]) ->
     {ok, sql_stream_store_actors_cursor:rows()} |
@@ -45,13 +45,17 @@ start_link(Other) ->
 exec(State, Sql, Params) when is_binary(Sql), is_list(Params) ->
     with_conn(State, fun(Conn) ->
         run(Conn, Sql, Params)
-    end).
+    end);
+exec(_State, _Sql, _Params) ->
+    {error, bad_args}.
 
 -spec exec_script(map(), binary()) -> ok | {error, term()}.
 exec_script(State, Sql) when is_binary(Sql) ->
     with_conn(State, fun(Conn) ->
         esqlite3:exec(Conn, Sql)
-    end).
+    end);
+exec_script(_State, _Sql) ->
+    {error, bad_args}.
 
 with_conn(#{connect := Fun}, Body) when is_function(Fun, 0), is_function(Body, 1) ->
     case Fun() of
@@ -70,10 +74,20 @@ with_conn(#{connect := Fun}, Body) when is_function(Fun, 0), is_function(Body, 1
             Error;
         Other ->
             {error, {unexpected_connect, Other}}
-    end.
+    end;
+with_conn(_State, _Body) ->
+    {error, bad_args}.
 
 run(Conn, Sql, Params) ->
-    case esqlite3:q(Conn, Sql, bind_params(Params)) of
+    case bind_params(Params) of
+        {ok, Bound} ->
+            run_bound(Conn, Sql, Bound);
+        {error, _} = Error ->
+            Error
+    end.
+
+run_bound(Conn, Sql, Bound) ->
+    case esqlite3:q(Conn, Sql, Bound) of
         Rows when is_list(Rows) ->
             statement_result(Conn, Sql, Rows);
         {error, Reason} ->
@@ -85,12 +99,24 @@ run(Conn, Sql, Params) ->
 %% `{int, N}` would be `bind_int`. A bare integer is `bind_int64`.
 %% Index 1 is `?1`, even if that token is not the first placeholder.
 bind_params(Params) ->
-    [bind_param(Param) || Param <- Params].
+    bind_params(Params, []).
+
+bind_params([], Acc) ->
+    {ok, lists:reverse(Acc)};
+bind_params([Param | Rest], Acc) ->
+    case bind_param(Param) of
+        {ok, Bound} ->
+            bind_params(Rest, [Bound | Acc]);
+        {error, _} = Error ->
+            Error
+    end.
 
 bind_param({text, Bin}) when is_binary(Bin) ->
-    {text, Bin};
+    {ok, {text, Bin}};
 bind_param({int, N}) when is_integer(N) ->
-    N.
+    {ok, N};
+bind_param(_Other) ->
+    {error, bad_param}.
 
 statement_result(Conn, Sql, Rows) ->
     case kind(Sql) of
@@ -148,8 +174,10 @@ convert_cell(undefined) ->
 convert_cell(Cell) ->
     Cell.
 
-%% The adapter is not a process. A printed cursor state still holds
-%% `connect`, and that fun can close over a password. Hide it.
+%% The adapter is not a process, so OTP never calls this. A caller
+%% that prints a cursor state can use it: `connect` can close over a
+%% password. Actor and tree `format_status` already hide the runtime
+%% map, including the cursor.
 -spec format_status(map()) -> map().
 format_status(Status) when is_map(Status) ->
     maps:map(fun mask_status_field/2, Status).
