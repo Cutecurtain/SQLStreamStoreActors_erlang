@@ -51,6 +51,7 @@
     format_status_hides_secret_on_crash/1,
     format_status_default_hides_secret_on_crash/1,
     format_status_pure_supervisor_hides_secret/1,
+    actor_status_hides_cursor_connect/1,
     domain_gone_after_normal_stop/1,
     domain_gone_after_shutdown/1,
     domain_gone_after_kill/1,
@@ -143,6 +144,7 @@ all() ->
         format_status_hides_secret_on_crash,
         format_status_default_hides_secret_on_crash,
         format_status_pure_supervisor_hides_secret,
+        actor_status_hides_cursor_connect,
         domain_gone_after_normal_stop,
         domain_gone_after_shutdown,
         domain_gone_after_kill,
@@ -782,6 +784,25 @@ format_status_hides_secret_on_crash(Config) ->
 %% No user `format_status`. The shell default still hides the secret.
 format_status_default_hides_secret_on_crash(Config) ->
     assert_secret_hidden(Config, <<"secret-plain">>, actors_secret_plain).
+
+%% The adapter is not a process. The cursor, including `connect`,
+%% lives in the actor runtime map. Status must not print that fun.
+actor_status_hides_cursor_connect(Config) ->
+    World = world(Config),
+    {cursor, _Mod, State} = maps:get(cursor, World),
+    case is_map(State) andalso maps:is_key(connect, State) of
+        false ->
+            {skip, "in-memory cursor has no connect fun"};
+        true ->
+            Connect = maps:get(connect, State),
+            true = is_function(Connect, 0),
+            Printed = iolist_to_binary(io_lib:format("~p", [Connect])),
+            {ok, Pid} = actors_ct:start(World, <<"cursor-connect">>, actors_edge),
+            Status = sys:get_status(Pid),
+            Text = iolist_to_binary(io_lib:format("~0p", [Status])),
+            false = binary:match(Text, Printed) =/= nomatch,
+            ok = sql_stream_store_actors:close(Pid)
+    end.
 
 %% A supervisor with no `handle_call/3` keeps the runtime map in the
 %% registered tree. That process must hide the seed the same way.

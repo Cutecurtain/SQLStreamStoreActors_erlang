@@ -108,6 +108,8 @@ Store and crypto 1.0.0 have no upgrade support. That arrived in their 1.1.0, and
 
 `read_forwards/3` stays in 1.3.0. Removing it before this version is tagged opens an undef window on those upgrade paths. Drop it in the next minor.
 
+The dialect adapters stayed at 1.2.0 through actors 1.2.5. Each adapter package is 1.3.0 and has `.appup` from 1.2.0, up and down. The adapter is not a process. The instruction is `load_module`.
+
 # Publishing
 
 Publish from the application directory. `rebar3 hex publish --app` at this root uses the umbrella lock, and that lock would pin every driver. `sql_stream_store_actors` goes first. The dialect packages depend on it.

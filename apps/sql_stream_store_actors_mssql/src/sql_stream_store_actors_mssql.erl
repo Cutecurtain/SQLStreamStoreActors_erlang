@@ -48,8 +48,8 @@ start_link(#{connect := Connect} = Opts) when is_function(Connect, 0) ->
         {error, _} = Error ->
             Error
     end;
-start_link(Opts) ->
-    {error, {bad_options, Opts}}.
+start_link(_Opts) ->
+    {error, bad_options}.
 
 schema_of(#{schema := Schema}) when is_binary(Schema) ->
     {ok, Schema};
@@ -82,13 +82,17 @@ exec(State, Sql, Params) when is_binary(Sql), is_list(Params) ->
             end;
         Other ->
             Other
-    end.
+    end;
+exec(_State, _Sql, _Params) ->
+    {error, bad_args}.
 
 -spec exec_script(map(), binary()) -> ok | {error, term()}.
 exec_script(State, Sql) when is_binary(Sql) ->
     with_connection(State, fun(Conn) ->
         run_batches(Conn, split_go(Sql))
-    end).
+    end);
+exec_script(_State, _Sql) ->
+    {error, bad_args}.
 
 %% The container returns `{ok, Pid, String}`. The contract's connect
 %% fun returns `{ok, Ref}`. Accept both. A failed disconnect must not
@@ -171,8 +175,8 @@ param_literal({text, Bin}) when is_binary(Bin) ->
     end;
 param_literal({int, N}) when is_integer(N) ->
     {ok, integer_to_binary(N)};
-param_literal(Other) ->
-    {error, {bad_param, Other}}.
+param_literal(_Other) ->
+    {error, bad_param}.
 
 nchar_expr([]) ->
     <<"N''">>;
@@ -268,8 +272,8 @@ odbc_param({int, N}) when is_integer(N) ->
     %% so the value is the decimal text, not a 32-bit integer.
     Digits = integer_to_list(N),
     {ok, {{sql_numeric, 19, 0}, [Digits]}};
-odbc_param(Other) ->
-    {error, {bad_param, Other}}.
+odbc_param(_Other) ->
+    {error, bad_param}.
 
 query_result(_Sql, _Params, {updated, N}) when is_integer(N), N >= 0 ->
     {ok, N};
@@ -492,8 +496,10 @@ error_text(List) when is_list(List) ->
 error_text(Other) ->
     lists:flatten(io_lib:format("~p", [Other])).
 
-%% The adapter is not a process. A printed cursor state still holds
-%% `connect`, and that fun can close over a password. Hide it.
+%% The adapter is not a process, so OTP never calls this. A caller
+%% that prints a cursor state can use it: `connect` can close over a
+%% password. Actor and tree `format_status` already hide the runtime
+%% map, including the cursor.
 -spec format_status(map()) -> map().
 format_status(Status) when is_map(Status) ->
     maps:map(fun mask_status_field/2, Status).
