@@ -28,6 +28,8 @@
     delete_child_leaves_cursor/1,
     format_status_masks_connect/1,
     errors_hide_connect_and_params/1,
+    query_error_keeps_sqlstate_and_codename/1,
+    unexpected_connect_hides_return/1,
     appup_from_1_2_0/1
 ]).
 
@@ -49,6 +51,8 @@ all() ->
         delete_child_leaves_cursor,
         format_status_masks_connect,
         errors_hide_connect_and_params,
+        query_error_keeps_sqlstate_and_codename,
+        unexpected_connect_hides_return,
         appup_from_1_2_0
     ].
 
@@ -197,6 +201,7 @@ errors_hide_connect_and_params(Config) ->
         connect => not_a_fun,
         password => Secret
     }),
+    bad_options = StartReason,
     false = contains_term(StartReason, Secret),
     false = contains_term(StartReason, Connect),
     {cursor, Mod, State} = ?config(cursor, Config),
@@ -205,6 +210,58 @@ errors_hide_connect_and_params(Config) ->
     false = contains_term(ExecReason, maps:get(connect, State)),
     {error, ParamReason} = Mod:exec(State, <<"select 1">>, [Payload]),
     false = contains_term(ParamReason, Payload).
+
+%% DETAIL on a check violation is `Failing row contains (...)`.
+%% The adapter must keep SQLSTATE and the code name and drop that text.
+query_error_keeps_sqlstate_and_codename(Config) ->
+    {cursor, Mod, State} = ?config(cursor, Config),
+    Payload = <<"cursor-payload-secret">>,
+    Table = <<"actor_cursor_mask_probe">>,
+    ok = Mod:exec_script(
+        State,
+        <<
+            "DROP TABLE IF EXISTS actor_cursor_mask_probe;"
+            "CREATE TABLE actor_cursor_mask_probe ("
+            "payload text NOT NULL,"
+            "CONSTRAINT actor_cursor_mask_probe_payload_check "
+            "CHECK (payload = 'ok')"
+            ")"
+        >>
+    ),
+    try
+        {error, ExecReason} = Mod:exec(
+            State,
+            <<"INSERT INTO actor_cursor_mask_probe (payload) VALUES ($1)">>,
+            [{text, Payload}]
+        ),
+        {<<"23514">>, check_violation} = ExecReason,
+        false = contains_term(ExecReason, Payload),
+        false = contains_term(ExecReason, <<"Failing row">>),
+        {error, ScriptReason} = Mod:exec_script(
+            State,
+            <<"INSERT INTO actor_cursor_mask_probe (payload) VALUES ('cursor-payload-secret')">>
+        ),
+        {<<"23514">>, check_violation} = ScriptReason,
+        false = contains_term(ScriptReason, Payload),
+        false = contains_term(ScriptReason, <<"Failing row">>)
+    after
+        _ = Mod:exec_script(State, <<"DROP TABLE IF EXISTS ", Table/binary>>)
+    end.
+
+unexpected_connect_hides_return(Config) ->
+    Secret = <<"cursor-connect-secret">>,
+    Schema = maps:get(schema, ?config(fixture, Config)),
+    Connect = fun() -> {not_a_connection, Secret} end,
+    {ok, {cursor, Mod, State}} = sql_stream_store_actors_postgres:start_link(#{
+        connect => Connect,
+        schema => Schema
+    }),
+    {error, ExecReason} = Mod:exec(State, <<"select 1">>, []),
+    bad_connect = ExecReason,
+    false = contains_term(ExecReason, Secret),
+    {error, ScriptReason} = Mod:exec_script(State, <<"select 1">>),
+    bad_connect = ScriptReason,
+    false = contains_term(ScriptReason, Secret).
 
 appup_from_1_2_0(_Config) ->
     Path = appup_path(),

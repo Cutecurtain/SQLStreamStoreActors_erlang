@@ -22,6 +22,7 @@
     missing_table_is_not_duplicate/1,
     format_status_masks_connect/1,
     errors_hide_connect_and_params/1,
+    unexpected_connect_hides_return/1,
     appup_from_1_2_0/1
 ]).
 
@@ -40,6 +41,7 @@ all() ->
         missing_table_is_not_duplicate,
         format_status_masks_connect,
         errors_hide_connect_and_params,
+        unexpected_connect_hides_return,
         appup_from_1_2_0
     ].
 
@@ -215,6 +217,9 @@ errors_hide_connect_and_params(Config) ->
         connect => not_a_fun,
         password => Secret
     }),
+    bad_options = StartReason,
+    {error, bad_options} = sql_stream_store_actors_sqlite:start_link(#{}),
+    {error, bad_options} = sql_stream_store_actors_sqlite:start_link(not_a_map),
     false = contains_term(StartReason, Secret),
     false = contains_term(StartReason, Connect),
     {cursor, Mod, State} = cursor(Config),
@@ -223,6 +228,19 @@ errors_hide_connect_and_params(Config) ->
     false = contains_term(ExecReason, maps:get(connect, State)),
     {error, ParamReason} = Mod:exec(State, <<"select 1">>, [Payload]),
     false = contains_term(ParamReason, Payload).
+
+unexpected_connect_hides_return(_Config) ->
+    Secret = <<"cursor-connect-secret">>,
+    Connect = fun() -> {not_a_connection, Secret} end,
+    {ok, {cursor, Mod, State}} = sql_stream_store_actors_sqlite:start_link(#{
+        connect => Connect
+    }),
+    {error, ExecReason} = Mod:exec(State, <<"select 1">>, []),
+    unexpected_connect = ExecReason,
+    false = contains_term(ExecReason, Secret),
+    {error, ScriptReason} = Mod:exec_script(State, <<"select 1">>),
+    unexpected_connect = ScriptReason,
+    false = contains_term(ScriptReason, Secret).
 
 appup_from_1_2_0(_Config) ->
     Path = appup_path(),
